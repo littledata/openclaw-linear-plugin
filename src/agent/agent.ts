@@ -1,8 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
-import { homedir } from "node:os";
-import { mkdirSync, readFileSync } from "node:fs";
-import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
+import type { OpenClawConfig, OpenClawPluginApi } from "openclaw/plugin-sdk";
 import type { LinearAgentApi, ActivityContent, ActivityEmitOptions } from "../api/linear-api.js";
 import { InactivityWatchdog, resolveWatchdogConfig } from "./watchdog.js";
 import { bindAgentRunToIssue, unbindAgentRunFromIssue } from "../pipeline/active-session.js";
@@ -14,33 +11,6 @@ import {
   unbindActiveCodexRun,
   type ActiveCodexRunBinding,
 } from "./codex-steering.js";
-
-// ---------------------------------------------------------------------------
-// Agent directory resolution (config-based, not ext API which ignores agentId)
-// ---------------------------------------------------------------------------
-
-interface AgentDirs {
-  workspaceDir: string;
-  agentDir: string;
-}
-
-function resolveAgentDirs(agentId: string, config: Record<string, any>): AgentDirs {
-  const home = homedir();
-  const agentList = config?.agents?.list as Array<Record<string, any>> | undefined;
-  const agentEntry = agentList?.find((a) => a.id === agentId);
-
-  // Workspace: agent-specific override → agents.defaults.workspace → fallback
-  const workspaceDir = agentEntry?.workspace
-    ?? config?.agents?.defaults?.workspace
-    ?? join(home, ".openclaw", "workspace");
-
-  // Agent runtime dir: always ~/.openclaw/agents/{agentId}/agent
-  // (matches OpenClaw's internal structure)
-  const agentDir = join(home, ".openclaw", "agents", agentId, "agent");
-  mkdirSync(agentDir, { recursive: true });
-
-  return { workspaceDir, agentDir };
-}
 
 export interface AgentRunResult {
   success: boolean;
@@ -380,52 +350,26 @@ async function runEmbedded(
   abortKey?: string,
   extraSystemPrompt?: string,
 ): Promise<AgentRunResult> {
-  // Load config so we can resolve agent dirs and providers correctly.
-  const origConfig = await api.runtime.config.loadConfig();
-  let config = origConfig;
-  let configAny = config as Record<string, any>;
-
-  // ── Read-only enforcement ──────────────────────────────────────────
-  // Clone the config and inject a tools.deny policy that strips every
-  // write-capable tool.  The deny list is merged with any existing deny
-  // entries so we don't clobber operator-level restrictions.
-  if (readOnly) {
-    configAny = JSON.parse(JSON.stringify(configAny));
-    config = configAny as typeof config;
-    if (!configAny.tools) configAny.tools = {};
-    const existing: string[] = Array.isArray(configAny.tools.deny) ? configAny.tools.deny : [];
-    configAny.tools.deny = [...new Set([...existing, ...READ_ONLY_DENY])];
-    api.logger.info(`Read-only mode: tools.deny = [${configAny.tools.deny.join(", ")}]`);
+  // current() is an immutable, shared snapshot. Apply this turn's policy to a private copy.
+  const config = structuredClone(api.runtime.config.current()) as OpenClawConfig;
+  const configAny = config as Record<string, any>;
+  if (readOnly || toolsDeny?.length) {
+    config.tools ??= {};
+    config.tools.deny = [...new Set([
+      ...(config.tools.deny ?? []),
+      ...(readOnly ? READ_ONLY_DENY : []),
+      ...(toolsDeny ?? []),
+    ])];
   }
 
-  // ── Additional toolsDeny entries ─────────────────────────────────────
-  if (toolsDeny?.length) {
-    if (config === origConfig) {
-      configAny = JSON.parse(JSON.stringify(origConfig));
-      config = configAny as typeof config;
-    }
-    if (!configAny.tools) configAny.tools = {};
-    const existing: string[] = Array.isArray(configAny.tools.deny) ? configAny.tools.deny : [];
-    configAny.tools.deny = [...new Set([...existing, ...toolsDeny])];
-  }
-
-  // Resolve workspace and agent dirs from config (ext API ignores agentId).
-  const dirs = resolveAgentDirs(agentId, configAny);
-  const { workspaceDir, agentDir } = dirs;
+  const workspaceDir = api.runtime.agent.resolveAgentWorkspaceDir(config, agentId);
+  const agentDir = api.runtime.agent.resolveAgentDir(config, agentId);
   const runId = randomUUID();
 
-  // Build session file path under the correct agent's sessions directory.
-  const sessionsDir = join(agentDir, "sessions");
-  try { mkdirSync(sessionsDir, { recursive: true }); } catch {}
-  const sessionFile = join(sessionsDir, `${sessionId}.jsonl`);
-
-  // Resolve model/provider from config — default is anthropic which requires
-  // a separate API key. Our agents use openrouter.
   const agentList = configAny?.agents?.list as Array<Record<string, any>> | undefined;
-  const agentEntry = agentList?.find((a) => a.id === agentId);
-  const modelRef: string =
-    agentEntry?.model?.primary ??
-    configAny?.agents?.defaults?.model?.primary ??
+  const agentEntry = configAny.agents?.entries?.[agentId] ?? agentList?.find((a) => a.id === agentId);
+  const selectedModel = agentEntry?.model ?? configAny.agents?.defaults?.model;
+  const modelRef: string = (typeof selectedModel === "string" ? selectedModel : selectedModel?.primary) ??
     `${api.runtime.agent.defaults.provider}/${api.runtime.agent.defaults.model}`;
 
   // Parse "provider/model-id" format (e.g. "openrouter/moonshotai/kimi-k2.5")
@@ -448,6 +392,23 @@ async function runEmbedded(
     provider = normalized.slice(0, separator);
     model = normalized.slice(separator + 1);
   }
+
+  const linearSessionId = streaming.agentSessionId;
+  const sessionKey = buildLinearCodexSessionKey(agentId, codexHarnessEnabled && abortKey ? linearSessionId : sessionId);
+  const sessions = api.runtime.agent.session;
+  const storePath = sessions.resolveStorePath(config.session?.store, { agentId });
+  const overrides = codexHarnessEnabled
+    ? { chatType: "direct" as const, agentRuntimeOverride: "codex", providerOverride: provider, modelOverride: model }
+    : {};
+  const entry = await sessions.patchSessionEntry({
+    agentId,
+    sessionKey,
+    storePath,
+    fallbackEntry: { sessionId, updatedAt: Date.now(), ...overrides },
+    preserveActivity: true,
+    update: () => overrides,
+  });
+  if (!entry) throw new Error("Could not resolve the Linear agent session");
 
   api.logger.info(`Embedded agent run: agent=${agentId} session=${sessionId} runId=${runId} provider=${provider} model=${model} workspaceDir=${workspaceDir} agentDir=${agentDir}`);
 
@@ -474,7 +435,7 @@ async function runEmbedded(
     label: `embedded:${agentId}:${sessionId}`,
     logger: api.logger,
     onKill: () => {
-      // The AbortController wired to runEmbeddedPiAgent below is the
+      // The AbortController wired to runEmbeddedAgent below is the
       // canonical way to stop an in-flight embedded run; no extra
       // host-side abort call is needed.
       controller.abort();
@@ -519,60 +480,29 @@ async function runEmbedded(
   };
 
   let codexBinding: ActiveCodexRunBinding | undefined;
-  const linearSessionId = streaming.agentSessionId;
-  const codexSessionKey = buildLinearCodexSessionKey(agentId, linearSessionId);
   if (codexHarnessEnabled && abortKey) {
-    const sessionEntry = {
-      sessionId,
-      updatedAt: Date.now(),
-      sessionFile,
-      chatType: "direct" as const,
-      agentRuntimeOverride: "codex",
-      providerOverride: provider,
-      modelOverride: model,
-    };
-    const sessionRuntime = api.runtime.agent.session;
-    const existingEntry = sessionRuntime?.getSessionEntry?.({
-      agentId,
-      sessionKey: codexSessionKey,
-    });
-    if (existingEntry && sessionRuntime?.patchSessionEntry) {
-      await sessionRuntime.patchSessionEntry({
-        agentId,
-        sessionKey: codexSessionKey,
-        fallbackEntry: sessionEntry,
-        preserveActivity: true,
-        update: () => sessionEntry,
-      });
-    } else {
-      await sessionRuntime?.upsertSessionEntry?.({
-        agentId,
-        sessionKey: codexSessionKey,
-        entry: sessionEntry,
-      });
-    }
     codexBinding = bindActiveCodexRun({
       issueId: abortKey,
       linearSessionId,
       agentId,
-      openClawSessionId: sessionId,
-      sessionKey: codexSessionKey,
+      openClawSessionId: entry.sessionId,
+      sessionKey,
       runId,
     });
   }
 
-  let result: Awaited<ReturnType<typeof api.runtime.agent.runEmbeddedPiAgent>>;
+  let result: Awaited<ReturnType<typeof api.runtime.agent.runEmbeddedAgent>>;
   try {
-    result = await api.runtime.agent.runEmbeddedPiAgent({
-      sessionId,
+    result = await api.runtime.agent.runEmbeddedAgent({
+      sessionId: entry.sessionId,
+      sessionKey,
+      sessionTarget: { agentId, sessionId: entry.sessionId, sessionKey, storePath },
       ...(codexHarnessEnabled ? {
-        sessionKey: codexSessionKey,
         agentHarnessRuntimeOverride: "codex",
         messageChannel: "linear",
         messageProvider: "linear",
         chatType: "direct" as const,
       } : {}),
-      sessionFile,
       workspaceDir,
       agentDir,
       prompt: message,

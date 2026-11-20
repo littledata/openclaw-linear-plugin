@@ -55,7 +55,7 @@ function createApi(): OpenClawPluginApi {
     },
     runtime: {
       config: {
-        loadConfig: vi.fn().mockReturnValue({ agents: { list: [] } }),
+        current: vi.fn().mockReturnValue({ agents: { list: [] } }),
       },
       system: {
         runCommandWithTimeout: vi.fn().mockResolvedValue({
@@ -376,7 +376,7 @@ describe("embedded tool activity projection", () => {
   it("emits one ephemeral start and one completed action paired by toolCallId", async () => {
     const api = createApi() as any;
     const emitActivity = vi.fn().mockResolvedValue(undefined);
-    const runEmbeddedPiAgent = vi.fn().mockImplementation(async (opts: any) => {
+    const runEmbeddedAgent = vi.fn().mockImplementation(async (opts: any) => {
       expect(opts.shouldEmitToolResult()).toBe(false);
       expect(opts.shouldEmitToolOutput()).toBe(false);
       opts.onPartialReply({
@@ -403,10 +403,18 @@ describe("embedded tool activity projection", () => {
       return { payloads: [{ text: "REVIEW: pass" }], meta: { durationMs: 10 } };
     });
     api.runtime.agent = {
+      resolveAgentWorkspaceDir: vi.fn(() => "/workspace/apex"),
+      resolveAgentDir: vi.fn(() => "/profile/agents/apex/agent"),
       defaults: { provider: "openrouter", model: "test-model" },
-      runEmbeddedPiAgent,
+      runEmbeddedAgent,
+      session: { resolveStorePath: () => "/profile/agents/apex/agent/openclaw-agent.sqlite", patchSessionEntry: async ({fallbackEntry}: any) => fallbackEntry },
     };
 
+    const snapshot = {
+      tools: { deny: ["gateway"] },
+      agents: { entries: { apex: { model: "openai/test-planner" } } },
+    };
+    vi.mocked(api.runtime.config.current).mockReturnValue(snapshot as any);
     const result = await runAgent({
       api,
       agentId: "apex",
@@ -418,6 +426,15 @@ describe("embedded tool activity projection", () => {
     });
 
     expect(result.success).toBe(true);
+    expect(runEmbeddedAgent).toHaveBeenCalledWith(expect.objectContaining({
+      workspaceDir: "/workspace/apex",
+      agentDir: "/profile/agents/apex/agent",
+      provider: "openai",
+      model: "test-planner",
+      sessionTarget: expect.objectContaining({ agentId: "apex", storePath: "/profile/agents/apex/agent/openclaw-agent.sqlite" }),
+      config: expect.objectContaining({ tools: { deny: expect.arrayContaining(["gateway", "write", "edit"]) } }),
+    }));
+    expect(snapshot.tools.deny).toEqual(["gateway"]);
     expect(emitActivity).toHaveBeenCalledTimes(3);
     expect(emitActivity).toHaveBeenNthCalledWith(
       1,
@@ -449,14 +466,14 @@ describe("embedded tool activity projection", () => {
       }),
       undefined,
     );
-    expect(runEmbeddedPiAgent.mock.calls[0][0].extraSystemPrompt).toContain(
+    expect(runEmbeddedAgent.mock.calls[0][0].extraSystemPrompt).toContain(
       "Repository shell commands are allowed only through the container_* tools",
     );
-    expect(runEmbeddedPiAgent.mock.calls[0][0].extraSystemPrompt).toContain(
+    expect(runEmbeddedAgent.mock.calls[0][0].extraSystemPrompt).toContain(
       "LINEAR PROGRESS VISIBILITY",
     );
-    expect(runEmbeddedPiAgent.mock.calls[0][0].extraSystemPrompt).not.toContain("Do not run shell commands");
-    expect(runEmbeddedPiAgent.mock.calls[0][0]).not.toHaveProperty("agentHarnessRuntimeOverride");
+    expect(runEmbeddedAgent.mock.calls[0][0].extraSystemPrompt).not.toContain("Do not run shell commands");
+    expect(runEmbeddedAgent.mock.calls[0][0]).not.toHaveProperty("agentHarnessRuntimeOverride");
   });
 
   it("pretty-prints JSON and caps oversized values", () => {
@@ -503,15 +520,17 @@ describe("embedded tool activity projection", () => {
       codexHarnessModel: "openai/gpt-5.3-codex",
     };
     const emitActivity = vi.fn().mockResolvedValue(undefined);
-    const upsertSessionEntry = vi.fn().mockResolvedValue(undefined);
-    const runEmbeddedPiAgent = vi.fn().mockImplementation(async (opts: any) => {
+    const patchSessionEntry = vi.fn(({fallbackEntry}) => Promise.resolve(fallbackEntry));
+    const runEmbeddedAgent = vi.fn().mockImplementation(async (opts: any) => {
       await opts.onBlockReply({ text: "Codex needs input:\n1. Use migration A\n2. Use migration B" });
       return { payloads: [{ text: "done" }], meta: { durationMs: 10 } };
     });
     api.runtime.agent = {
+      resolveAgentWorkspaceDir: vi.fn(() => "/workspace/apex"),
+      resolveAgentDir: vi.fn(() => "/profile/agents/apex/agent"),
       defaults: { provider: "openrouter", model: "test-model" },
-      session: { upsertSessionEntry },
-      runEmbeddedPiAgent,
+      session: { resolveStorePath: () => "/profile/agents/apex/agent/openclaw-agent.sqlite", patchSessionEntry },
+      runEmbeddedAgent,
     };
 
     const result = await runAgent({
@@ -524,15 +543,15 @@ describe("embedded tool activity projection", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(runEmbeddedPiAgent).toHaveBeenCalledWith(expect.objectContaining({
+    expect(runEmbeddedAgent).toHaveBeenCalledWith(expect.objectContaining({
       sessionKey: "agent:apex:linear:direct:linear-session-1",
       agentHarnessRuntimeOverride: "codex",
       provider: "openai",
       model: "gpt-5.3-codex",
     }));
-    expect(upsertSessionEntry).toHaveBeenCalledWith(expect.objectContaining({
+    expect(patchSessionEntry).toHaveBeenCalledWith(expect.objectContaining({
       sessionKey: "agent:apex:linear:direct:linear-session-1",
-      entry: expect.objectContaining({
+      fallbackEntry: expect.objectContaining({
         sessionId: "linear-apex-CORE-1-0",
         agentRuntimeOverride: "codex",
       }),
