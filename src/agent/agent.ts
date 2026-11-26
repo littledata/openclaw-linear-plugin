@@ -56,6 +56,10 @@ export interface AgentRunResult {
   success: boolean;
   output: string;
   watchdogKilled?: boolean;
+  /** A transient infrastructure interruption that may be attempted once more. */
+  retryable?: boolean;
+  /** Concise operator-facing reason used in retry logs and activity. */
+  retryReason?: string;
 }
 
 export interface AgentStreamCallbacks {
@@ -135,19 +139,36 @@ function canonicalToolActivityName(toolName: string): string {
     : toolName;
 }
 
-/** Convert an internal tool identifier into its Linear activity title. */
-export function formatToolActivityTitle(toolName: string): string {
-  const canonicalName = canonicalToolActivityName(toolName);
-  if (canonicalName === "container_exec") return "Shell";
-  if (canonicalName === "container_search_code") return "Search Code";
-  return canonicalName
+/** Convert one namespace or tool-name segment into a readable title. */
+function titleCaseToolActivitySegment(value: string): string {
+  return value
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/[_-]+/g, " ")
     .trim()
     .split(/\s+/)
     .filter(Boolean)
     .map((word) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
-    .join(" ") || "Tool";
+    .join(" ");
+}
+
+/** Convert an internal tool identifier into its Linear activity title. */
+export function formatToolActivityTitle(toolName: string): string {
+  const canonicalName = canonicalToolActivityName(toolName);
+  if (canonicalName === "container_exec") return "Shell";
+  if (canonicalName === "container_search_code") return "Search Code";
+
+  const namespaceSeparator = canonicalName.indexOf(".");
+  if (namespaceSeparator > 0 && namespaceSeparator < canonicalName.length - 1) {
+    const namespace = titleCaseToolActivitySegment(
+      canonicalName.slice(0, namespaceSeparator),
+    );
+    const action = titleCaseToolActivitySegment(
+      canonicalName.slice(namespaceSeparator + 1),
+    );
+    if (namespace && action) return `[${namespace}] ${action}`;
+  }
+
+  return titleCaseToolActivitySegment(canonicalName) || "Tool";
 }
 
 /** Format tool arguments for the expandable Linear action parameter area. */
@@ -262,19 +283,25 @@ export async function runAgent(params: {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const result = await runAgentOnce(params);
 
-      if (result.success || !result.watchdogKilled || attempt === maxAttempts - 1) {
+      if (
+        result.success
+        || (!result.watchdogKilled && !result.retryable)
+        || attempt === maxAttempts - 1
+      ) {
         return result;
       }
 
+      const retryReason = result.retryReason
+        ?? (result.watchdogKilled ? "inactivity watchdog" : "transient runtime interruption");
       params.api.logger.warn(
-        `Agent ${params.agentId} killed by watchdog, retrying (attempt ${attempt + 1}/${maxAttempts})`,
+        `Agent ${params.agentId} interrupted by ${retryReason}, retrying (attempt ${attempt + 1}/${maxAttempts})`,
       );
 
       // Emit Linear activity about the retry if streaming
       if (params.streaming) {
         params.streaming.linearApi.emitActivity(params.streaming.agentSessionId, {
           type: "error",
-          body: `Agent killed by inactivity watchdog — no I/O for the configured threshold. Retrying...`,
+          body: `Agent interrupted by ${retryReason}. Retrying once...`,
         }).catch(() => {});
       }
     }
@@ -778,7 +805,38 @@ async function runEmbedded(
       },
       }),
     );
-
+  } catch (err) {
+    const abortError =
+      (err instanceof Error && err.name === "AbortError")
+      || /\babort(?:ed|error)?\b/i.test(String(err));
+    if (watchdog.wasKilled) {
+      const silenceSec = Math.round(watchdog.silenceMs / 1000);
+      api.logger.warn(
+        `Embedded agent killed by watchdog: agent=${agentId} session=${sessionId} silence=${silenceSec}s`,
+      );
+      return {
+        success: false,
+        output: `Agent killed by inactivity watchdog after ${silenceSec}s of silence.`,
+        watchdogKilled: true,
+        retryable: true,
+        retryReason: "inactivity watchdog",
+      };
+    }
+    if (abortError && !controller.signal.aborted) {
+      api.logger.warn(
+        `Embedded agent interrupted by runtime recovery: agent=${agentId} session=${sessionId}`,
+      );
+      return {
+        success: false,
+        output: "Embedded agent run was interrupted by OpenClaw runtime recovery.",
+        retryable: true,
+        retryReason: "OpenClaw runtime recovery",
+      };
+    }
+    if (abortError && controller.signal.aborted) {
+      return { success: false, output: "Agent run was stopped." };
+    }
+    throw err;
   } finally {
     await activityQueue;
     if (codexBinding) await drainCodexControls(codexBinding);

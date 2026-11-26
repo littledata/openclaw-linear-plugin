@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   ROLES,
   resolveRole,
@@ -8,6 +11,7 @@ import {
   resolveRoleBackend,
   resolveRoleModel,
   roleToolsDeny,
+  loadSkillGuidance,
 } from "./roles.js";
 
 describe("resolveRole", () => {
@@ -51,6 +55,41 @@ describe("resolveRoleModel", () => {
   });
 });
 
+describe("loadSkillGuidance", () => {
+  it("loads the skill-name directory from the active profile workspace", () => {
+    const workspace = mkdtempSync(join(tmpdir(), "reviewer-workspace-"));
+    const skillDir = join(workspace, "skills", "apex-review");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: apex-review\ndescription: Review code\n---\nReview the complete diff.",
+    );
+
+    try {
+      expect(
+        loadSkillGuidance(ROLES["apex-reviewer"], undefined, workspace),
+      ).toBe("Review the complete diff.");
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("loads recursively provisioned Tonone skills", () => {
+    const workspace = mkdtempSync(join(tmpdir(), "reviewer-workspace-"));
+    const skillDir = join(workspace, "skills", "tonone", "apex-review");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(skillDir, "SKILL.md"), "# Apex Review\nCheck every path.");
+
+    try {
+      expect(
+        loadSkillGuidance(ROLES["apex-reviewer"], undefined, workspace),
+      ).toContain("Check every path.");
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("buildRolePrompt", () => {
   it("binds the skill and names the issue", () => {
     const p = buildRolePrompt(ROLES.spine, { identifier: "CORE-1", phase: "implement" });
@@ -62,13 +101,25 @@ describe("buildRolePrompt", () => {
     const p = buildRolePrompt(ROLES.warden, { identifier: "CORE-2", phase: "review" });
     expect(p).toContain("SECURITY: pass");
     expect(p).toContain("REVIEWING");
-    expect(p).toContain("ONE bounded container_exec");
+    expect(p).toContain("container_snapshot");
     expect(p).toMatch(/Do not browse repository files through GitHub/i);
+  });
+  it("keeps Apex Reviewer self-sufficient and bounds optional delegation", () => {
+    const p = buildRolePrompt(ROLES["apex-reviewer"], {
+      identifier: "CORE-7",
+      phase: "review",
+      backend: "embedded",
+    });
+    expect(p).toContain("spawn no specialist");
+    expect(p).toContain("at most one narrowly scoped specialist");
+    expect(p).toContain("Do not spawn Warden or Proof");
+    expect(p).toContain("complete changed surface");
+    expect(p).toContain("truncated diff preview");
   });
   it("appends extra instructions", () => {
     const p = buildRolePrompt(ROLES.apex, { identifier: "CORE-3", phase: "plan", extra: "ROUTING-BLOB" });
     expect(p).toContain("ROUTING-BLOB");
-    expect(p).toContain("ONE bounded container_exec");
+    expect(p).toContain("container_snapshot");
   });
   it("embedded backend references the skill by name", () => {
     const p = buildRolePrompt(ROLES.warden, { identifier: "CORE-5", phase: "review", backend: "embedded" });
@@ -86,17 +137,18 @@ describe("buildRolePrompt", () => {
       for (const phase of ["plan", "implement", "review", "product"] as const) {
         const p = buildRolePrompt(role, { identifier: "CORE-4", phase });
         expect(p).toMatch(/Do NOT change the ticket's workflow state/);
-        expect(p).toMatch(/post a comment/); // Linear access is still allowed
+        expect(p).toMatch(/never post ticket comments/);
       }
     }
   });
 });
 
 describe("roleToolsDeny", () => {
-  it("does NOT deny linear_issues for any role (agents keep Linear access)", () => {
-    for (const role of Object.values(ROLES)) {
+  it("keeps Linear access except for Apex planning, which already receives the full issue", () => {
+    for (const role of Object.values(ROLES).filter((entry) => entry.id !== "apex")) {
       expect(roleToolsDeny(role)).not.toContain("linear_issues");
     }
+    expect(roleToolsDeny(ROLES.apex)).toContain("linear_issues");
   });
   it("denies the code CLIs for read-only roles (review can't rewrite code)", () => {
     expect(roleToolsDeny(ROLES.warden)).toEqual(

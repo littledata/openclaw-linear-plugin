@@ -33,7 +33,7 @@ export const ROLES = {
         label: "Apex",
         skill: "apex-plan",
         backend: "embedded",
-        readOnly: false,
+        readOnly: true,
         kind: "plan",
         subagents: ["spine", "relay", "flux", "prism", "forge"],
         summary: "the engineering lead — you scope the work, delegate to your specialist subagents in-session, and review the result before it moves on.",
@@ -179,35 +179,52 @@ export function resolveRoleBackend(role, pluginConfig) {
     return v === "codex" || v === "embedded" ? v : role.backend;
 }
 // ---------------------------------------------------------------------------
-// Skill-body loader (for codex-backed roles, which have no native skill system)
+// Skill-body loader (also used as a fallback for embedded skill discovery)
 // ---------------------------------------------------------------------------
 /**
- * Default directory holding the deployed role SKILL.md files, one subdir per
- * role id (matches Stage-1 deploy: `<workspace>/skills/littledata/<role>/`).
+ * Legacy default directory holding deployed Tonone role skills.
  */
 function defaultSkillsDir() {
-    return join(homedir(), ".openclaw", "workspace-coding", "skills", "littledata");
+    return join(homedir(), ".openclaw", "workspace-coding", "skills", "tonone");
 }
 /**
- * Load a role's SKILL.md body (frontmatter stripped) so it can be inlined into
- * a codex prompt — codex has no OpenClaw skill system, so the embedded runner's
- * native skill injection doesn't reach it. Returns null when the file is
- * missing (caller falls back to the one-line role summary).
+ * Load a role's SKILL.md body (frontmatter stripped) for prompt inlining.
+ *
+ * The active profile workspace is checked first so reviewer and coding
+ * profiles do not accidentally share a hard-coded skill root. The configured
+ * install/source directories and legacy coding root remain supported.
  * @param role - the role definition
  * @param pluginConfig - the plugin config (reads optional `skillsDir` override)
+ * @param workspace - active OpenClaw profile workspace
  * @returns the skill body text, or null if unavailable
  */
-export function loadSkillGuidance(role, pluginConfig) {
-    const dir = pluginConfig?.skillsDir || defaultSkillsDir();
-    try {
-        const raw = readFileSync(join(dir, role.id, "SKILL.md"), "utf8");
-        // Strip a leading YAML frontmatter block (--- ... ---).
-        const body = raw.replace(/^---\n[\s\S]*?\n---\n/, "").trim();
-        return body || null;
+export function loadSkillGuidance(role, pluginConfig, workspace) {
+    const configuredSource = pluginConfig?.skillsDir;
+    const configuredInstall = pluginConfig?.skillsInstallDir;
+    const roots = [
+        configuredSource,
+        configuredInstall,
+        ...(workspace
+            ? [join(workspace, "skills"), join(workspace, "skills", "tonone")]
+            : []),
+        defaultSkillsDir(),
+        join(homedir(), ".openclaw", "workspace-coding", "skills", "littledata"),
+    ].filter((value, index, all) => typeof value === "string" && value.length > 0 && all.indexOf(value) === index);
+    for (const root of roots) {
+        for (const directoryName of [role.skill, role.id]) {
+            try {
+                const raw = readFileSync(join(root, directoryName, "SKILL.md"), "utf8");
+                // Strip a leading YAML frontmatter block (--- ... ---).
+                const body = raw.replace(/^---\n[\s\S]*?\n---\n/, "").trim();
+                if (body)
+                    return body;
+            }
+            catch {
+                // Try the next profile/config/legacy location.
+            }
+        }
     }
-    catch {
-        return null;
-    }
+    return null;
 }
 // ---------------------------------------------------------------------------
 // Tool policy — what a role agent may NOT use
@@ -215,10 +232,10 @@ export function loadSkillGuidance(role, pluginConfig) {
 /**
  * Tools denied to a specialist role's embedded run.
  *
- * We do NOT deny `linear_issues` — agents keep full Linear access (read,
- * comment, sub-issues). Ticket TRANSITIONS are kept out of their hands by the
- * prompts (which never instruct a move) plus the pipeline owning every
- * transition, not by blocking the tool.
+ * Agents generally keep full Linear access (read, comment, sub-issues). Apex's
+ * plan turn is the exception: its task already includes the complete issue and
+ * it must finish with a small JSON result, so a redundant `linear_issues` call
+ * is denied there. Ticket transitions remain owned by the pipeline.
  *
  * Read-only roles (reviewers/planner/product) still can't invoke the code CLIs,
  * so a "review" phase can't silently rewrite code — that's about phase
@@ -227,20 +244,24 @@ export function loadSkillGuidance(role, pluginConfig) {
  * @returns tool names/groups to deny for this role's embedded run
  */
 export function roleToolsDeny(role) {
-    return role.readOnly
-        ? [
-            "cli_codex",
-            "cli_claude",
-            "cli_gemini",
-            // The prepared ticket container is the authoritative repository. These
-            // connector tools turn a local inspection into dozens of slow remote
-            // calls and cannot see unpushed work.
-            "codex_apps.github_search",
-            "codex_apps.github_fetch_file",
-            "github_search",
-            "github_fetch_file",
-        ]
-        : [];
+    if (!role.readOnly)
+        return [];
+    return [
+        "cli_codex",
+        "cli_claude",
+        "cli_gemini",
+        // The prepared ticket container is the authoritative repository. These
+        // connector tools turn a local inspection into dozens of slow remote
+        // calls and cannot see unpushed work.
+        "codex_apps.github_search",
+        "codex_apps.github_fetch_file",
+        "github_search",
+        "github_fetch_file",
+        // Planning already receives the complete issue body. Re-fetching it
+        // produced a huge connector payload in the failed EXP-1826 turn and
+        // distracted Apex from returning its required JSON result.
+        ...(role.id === "apex" ? ["linear_issues"] : []),
+    ];
 }
 /**
  * Build the extra system prompt that binds a role + its skill to a run. Kept
@@ -267,22 +288,31 @@ export function buildRolePrompt(role, opts) {
     // only when a phase succeeds. Agents keep Linear access for reads/comments/
     // sub-issues; they just must not move the ticket themselves.
     "Do NOT change the ticket's workflow state, status, or cycle — the pipeline " +
-        "handles all ticket transitions. You may read the issue or post a comment " +
-        "if useful, but never move it yourself.");
+        "handles all ticket transitions. You may read the issue for context, but put " +
+        "all plans, progress and results in the AgentSession — never post ticket comments.");
     if (opts.phase === "implement") {
-        lines.push("Implement ONLY the work assigned to you below, in the worktree provided.", "Read CLAUDE.md / AGENTS.md first, follow project conventions, run the tests,", "and commit your work with a clear message. Return a concise summary of what", "you changed and the test results. Do NOT touch the Linear issue.", "Do NOT push, open a PR, launch another Codex/agent, or attempt Apex review yourself.", "Return control after the commit; the orchestrator owns push, PR creation, and Apex review.", "Start discovery with one bounded shell call combining git status/log/diff, targeted rg, and", "small sed excerpts. Never base64-encode repository files or run one git show per file.");
+        lines.push("Implement ONLY the work assigned to you below, in the worktree provided.", "Read CLAUDE.md / AGENTS.md first, follow project conventions, run the tests,", "and commit your work with a clear message. Return a concise summary of what", "you changed and the test results. Do NOT touch the Linear issue.", "Do NOT push, open a PR, launch another Codex/agent, or attempt Apex review yourself.", "Return control after the commit; the orchestrator owns push, PR creation, and Apex review.", "Start with container_snapshot. Use at most one targeted discovery batch before editing, batch related", "changes into one patch where practical, and run container_validate once after the final edit.", "Never base64-encode repository files or run one git show per file.");
     }
     else if (opts.phase === "review") {
         lines.push("You are REVIEWING, not implementing — read and analyse only, change nothing.", "The prepared ticket container is the authoritative source, including unpushed work. " +
-            "Start with ONE bounded container_exec call that batches git status/diff/log plus targeted " +
-            "rg/sed reads. Use additional container_* calls only when the first result identifies a gap. " +
-            "Do not browse repository files through GitHub search/fetch tools.", role.verdictTag
+            "Start with container_snapshot, then use bounded, batched container_exec or container_search_code calls " +
+            "until you have inspected the complete changed surface and relevant code paths. A truncated diff preview " +
+            "is never sufficient for a verdict. Do not browse repository files through GitHub search/fetch tools.", ...(role.id === "apex-reviewer"
+            ? [
+                "Perform the primary review yourself. Do not spawn Warden or Proof; they run as separate configured gates.",
+                "For an ordinary single-area PR, spawn no specialist. Delegate at most one narrowly scoped specialist only",
+                "when the diff genuinely requires domain expertise you cannot cover from the prepared snapshot and code.",
+                "Your verdict is independent. Inspect human review requests and confirm whether the current code addresses",
+                "them, but never fail merely because another reviewer has not approved, still has a change request recorded,",
+                "or owns an unresolved thread. Do not quote raw hosting-provider status fields in the published review.",
+            ]
+            : []), role.verdictTag
             ? `End your response with EXACTLY one verdict line:\n\`${role.verdictTag}: pass\`  or  \`${role.verdictTag}: fail — <one-line reason>\``
             : "");
     }
     else if (opts.phase === "plan") {
-        lines.push("Produce an implementation plan. Read the issue and the codebase, then decide", "which implementer specialists own which concerns and what each must build.", "The prepared ticket container is the authoritative codebase. Start with ONE bounded " +
-            "container_exec call that batches git status/log and targeted rg/sed reads; avoid serial " +
+        lines.push("Produce an implementation plan. Read the issue and the codebase, then decide", "which implementer specialists own which concerns and what each must build.", "The prepared ticket container is the authoritative codebase. Start with container_snapshot, " +
+            "then use at most one targeted read/search batch to close a concrete planning gap. Avoid serial " +
             "file-fetch calls and do not browse repository files through GitHub search/fetch tools.");
     }
     else if (opts.phase === "product") {

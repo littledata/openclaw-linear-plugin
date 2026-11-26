@@ -6,6 +6,8 @@ standard OpenClaw `SKILL.md`. Deploy by placing under the OpenClaw skills root
 
 | Skill | Role | Codes? |
 |---|---|---|
+| sift-triage | CORE/EXP ticket investigation, similarity, routing, and escalation | no |
+| lilagent-coding-sessions | Mentionable LilAgent control plane for LilCoder sessions | delegates only |
 | apex | Engineering lead — plan + review | no (coordinates) |
 | helm | Product — feature idea → brief | no |
 | lumen | Product analytics — metrics/tracking spec | delegates |

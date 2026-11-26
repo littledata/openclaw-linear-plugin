@@ -94,11 +94,6 @@ export function savePlan(worktreePath, plan) {
     const dir = ensureClawDir(worktreePath);
     writeFileSync(join(dir, "plan.md"), plan, "utf-8");
 }
-/** Save audit verdict for a given attempt. */
-export function saveAuditVerdict(worktreePath, attempt, verdict) {
-    const dir = ensureClawDir(worktreePath);
-    writeFileSync(join(dir, `audit-${attempt}.json`), JSON.stringify(verdict, null, 2) + "\n", "utf-8");
-}
 // ---------------------------------------------------------------------------
 // Interaction log
 // ---------------------------------------------------------------------------
@@ -234,21 +229,6 @@ export function readWorkerOutputs(worktreePath, maxAttempt) {
         }
     }
     return outputs;
-}
-/**
- * Read audit verdict artifacts for all attempts.
- */
-export function readAuditVerdicts(worktreePath, maxAttempt) {
-    const verdicts = [];
-    for (let i = 0; i <= maxAttempt; i++) {
-        try {
-            verdicts.push(readFileSync(join(clawDir(worktreePath), `audit-${i}.json`), "utf-8"));
-        }
-        catch {
-            verdicts.push("(not found)");
-        }
-    }
-    return verdicts;
 }
 /**
  * Read the interaction log entries.

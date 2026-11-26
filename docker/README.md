@@ -1,32 +1,25 @@
-# Per-session container execution (opt-in)
+# Per-ticket container execution
 
-`executionMode: "container"` runs each dispatch in its own Docker container that
-**clones the repo fresh**, instead of a `git worktree` off a shared local clone.
-This removes the shared `.git`/refs store, so concurrent dispatches on the same
-repo no longer serialize or race — the fix for multi-user parallelism.
+Every actionable delivery dispatch runs in a persistent per-ticket Docker
+container. Repositories are cloned into writable `/work/<repo>` directories;
+gateway credentials and GitHub App private keys remain on the host.
 
 ## Build the base image
 ```
 docker build -f docker/worker.Dockerfile -t openclaw-linear-worker:latest .
 ```
-Contains: Node 22, git, GitHub CLI (`gh`), ripgrep, Codex CLI. **No auth is baked
-in** — it is mounted/passed read-only at run time.
+The image contains Node 22, npm, Corepack, git, GitHub CLI (`gh`), ripgrep,
+`jq`, Python 3, Codex CLI, and CocoIndex code search (`ccc`). Repository package
+managers are selected from `package.json`/lockfiles through Corepack. Ruby,
+pnpm, and the CircleCI CLI are not guaranteed. No authentication is baked into
+the image.
 
 ## How it works
-- `src/infra/container-runner.ts` builds the `docker run` invocation
-  (`buildDockerRunArgs`) and the static in-container script (`WORKER_SCRIPT`).
-- Dynamic values (remote URL, branch, prompt, model, effort) are passed as **env
-  vars**, never interpolated into the shell script → injection-safe.
-- Auth is mounted read-only: `~/.codex` (Codex ChatGPT OAuth), `~/.git-credentials`
-  (git push), and `GH_TOKEN` for `gh pr create`.
-
-## Remaining wiring (needs a live dispatch to validate)
-1. Derive each repo's remote URL from the `repos[].github` config field
-   (`owner/repo` + `hostname`) → `https://{hostname}/{github}.git`.
-2. In `src/tools/codex-tool.ts`, when `pluginConfig.executionMode === "container"`,
-   call the container runner instead of the local `codex exec`; stream its JSONL
-   output through the existing `mapCodexEventToActivity` mapper.
-3. Skip host worktree creation in `webhook.ts`/`pipeline.ts` for container mode.
-4. Add resource limits (`--memory`, `--cpus`) and an egress policy as needed.
-
-Default stays `worktree` so existing behavior is unchanged.
+- `src/infra/container-runner.ts` owns lifecycle, repository checkout, command
+  execution, Git status, commits, and PR/review publication.
+- `src/pipeline/webhook.ts` resolves repositories and starts/reuses the ticket
+  container before dispatch.
+- `src/pipeline/orchestrator.ts` runs implementation and review phases against
+  that container.
+- Short-lived GitHub installation tokens are passed only to the trusted Git or
+  `gh` command that needs them.

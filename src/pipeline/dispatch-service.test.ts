@@ -10,7 +10,10 @@ vi.mock("node:fs", () => ({ existsSync: existsSyncMock }));
 vi.mock("../infra/codex-worktree.js", () => ({ getWorktreeStatus: getWorktreeStatusMock }));
 vi.mock("../infra/container-runner.js", () => ({ containerGitStatus: containerGitStatusMock }));
 
-import { hasDispatchWorkspaceActivity } from "./dispatch-service.js";
+import {
+  hasDispatchWorkspaceActivity,
+  listRestartInterruptedDispatches,
+} from "./dispatch-service.js";
 
 const baseDispatch = {
   issueId: "issue-1",
@@ -53,5 +56,27 @@ describe("hasDispatchWorkspaceActivity", () => {
       containerName: "openclaw-linear-CORE-1",
       containerRepos: ["transaction-monitor-2"],
     } as any)).toBe(true);
+  });
+});
+
+describe("listRestartInterruptedDispatches", () => {
+  it("pauses only agent turns that were executing when the gateway stopped", () => {
+    const state = {
+      version: 2,
+      dispatches: {
+        active: {
+          working: { ...baseDispatch, issueIdentifier: "CORE-1", status: "working" },
+          auditing: { ...baseDispatch, issueIdentifier: "CORE-2", status: "auditing" },
+          dispatched: { ...baseDispatch, issueIdentifier: "CORE-3", status: "dispatched" },
+          paused: { ...baseDispatch, issueIdentifier: "CORE-4", status: "paused" },
+        },
+        completed: {},
+      },
+      sessionMap: {},
+      processedEvents: [],
+    } as any;
+
+    expect(listRestartInterruptedDispatches(state).map((entry) => entry.issueIdentifier))
+      .toEqual(["CORE-1", "CORE-2"]);
   });
 });

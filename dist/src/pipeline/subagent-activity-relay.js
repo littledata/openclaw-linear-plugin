@@ -48,6 +48,7 @@ export function extractVisibleAssistantText(message) {
 export class SubagentActivityRelay {
     linearApi;
     logger;
+    options;
     bindings;
     pendingTools;
     startedToolIds;
@@ -58,10 +59,12 @@ export class SubagentActivityRelay {
      * @param linearApi - Linear activity API
      * @param logger - best-effort diagnostic logger
      * @param state - shared runtime state; isolated by default for callers/tests
+     * @param options - optional visible-text observers
      */
-    constructor(linearApi, logger, state = createSubagentActivityRelayState()) {
+    constructor(linearApi, logger, state = createSubagentActivityRelayState(), options = {}) {
         this.linearApi = linearApi;
         this.logger = logger;
+        this.options = options;
         this.bindings = state.bindings;
         this.pendingTools = state.pendingTools;
         this.startedToolIds = state.startedToolIds;
@@ -223,6 +226,12 @@ export class SubagentActivityRelay {
             return;
         this.messageFingerprints.set(fingerprint, now);
         this.trimMessageFingerprints(now);
+        try {
+            await this.options.onAssistantText?.(binding, body);
+        }
+        catch (error) {
+            this.logger?.warn(`[subagent-activity] assistant observer failed: ${error}`);
+        }
         await this.emit(binding.agentSessionId, {
             type: "thought",
             body: binding.dedicatedSession ? body : `${binding.agentLabel} — ${body}`,

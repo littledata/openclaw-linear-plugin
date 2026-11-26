@@ -30,7 +30,6 @@ const {
   mockGetTeamStates,
   mockCreateSessionOnIssue,
   mockClassifyIntent,
-  mockSpawnWorker,
   mockRunStatePlan,
   mockSetActiveSession,
   mockClearActiveSession,
@@ -47,7 +46,6 @@ const {
   mockGetTeamStates: vi.fn(),
   mockCreateSessionOnIssue: vi.fn(),
   mockClassifyIntent: vi.fn(),
-  mockSpawnWorker: vi.fn(),
   mockRunStatePlan: vi.fn().mockResolvedValue(undefined),
   mockSetActiveSession: vi.fn(),
   mockClearActiveSession: vi.fn(),
@@ -80,11 +78,7 @@ vi.mock("../api/linear-api.js", () => ({
   }),
 }));
 
-vi.mock("../pipeline/pipeline.js", () => ({
-  spawnWorker: mockSpawnWorker,
-  runPlannerStage: vi.fn().mockResolvedValue("mock plan"),
-  runFullPipeline: vi.fn().mockResolvedValue(undefined),
-  resumePipeline: vi.fn().mockResolvedValue(undefined),
+vi.mock("../pipeline/project-context.js", () => ({
   buildProjectContext: () => "",
 }));
 
@@ -143,6 +137,8 @@ vi.mock("../infra/container-runner.js", () => ({
   stopContainerRun: vi.fn().mockReturnValue(false),
   containerNameForIssue: (id: string) => `openclaw-linear-${id}`,
   checkoutPullRequestInContainer: vi.fn().mockResolvedValue({ status: 0, stdout: "", stderr: "" }),
+  ensureContainerAlive: vi.fn().mockResolvedValue("openclaw-linear-ENG-123"),
+  renameBranchInContainer: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" }),
 }));
 
 vi.mock("../infra/container-registry.js", () => ({
@@ -166,9 +162,15 @@ vi.mock("../infra/multi-repo.js", () => ({
 
 vi.mock("../pipeline/artifacts.js", () => ({
   ensureClawDir: vi.fn(),
+  readManifest: vi.fn().mockReturnValue(null),
+  updateManifest: vi.fn(),
   writeManifest: vi.fn(),
   writeDispatchMemory: vi.fn(),
   resolveOrchestratorWorkspace: vi.fn().mockReturnValue("/mock/workspace"),
+}));
+
+vi.mock("../pipeline/coding-session-handoff.js", () => ({
+  takeCodingSessionHandoff: vi.fn().mockReturnValue(undefined),
 }));
 
 vi.mock("../pipeline/planning-state.js", () => ({
@@ -218,7 +220,10 @@ function createApi(): OpenClawPluginApi {
       debug: vi.fn(),
     },
     runtime: {},
-    pluginConfig: { defaultAgentId: "mal" },
+    pluginConfig: {
+      defaultAgentId: "mal",
+      triage: { enabled: true },
+    },
   } as unknown as OpenClawPluginApi;
 }
 
@@ -319,7 +324,6 @@ beforeEach(() => {
     { id: "st-canceled", name: "Canceled", type: "canceled" },
   ]);
   mockRunAgent.mockResolvedValue({ success: true, output: "Agent response text" });
-  mockSpawnWorker.mockResolvedValue(undefined);
   mockClassifyIntent.mockResolvedValue({
     intent: "general",
     reasoning: "test fallback",
@@ -679,9 +683,12 @@ describe("webhook scenario tests — full handler flows", () => {
   });
 
   describe("AppUserNotification", () => {
-    it("ignored: returns 200 with no API calls", async () => {
+    it("ignores notifications unrelated to assignment", async () => {
       const api = createApi();
-      const result = await postWebhook(api, makeAppUserNotification());
+      const result = await postWebhook(api, makeAppUserNotification({
+        action: "issueCommentReaction",
+        notification: { type: "issueCommentReaction" },
+      }));
       expect(result.status).toBe(200);
 
       const logs = infoLogs(api);

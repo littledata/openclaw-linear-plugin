@@ -7,7 +7,8 @@ export default defineConfig({
       provider: "v8",
       include: [
         "src/pipeline/artifacts.ts",
-        "src/pipeline/pipeline.ts",
+        "src/pipeline/project-context.ts",
+        "src/pipeline/prompt-config.ts",
         "src/pipeline/dispatch-state.ts",
         "src/pipeline/active-session.ts",
         "src/pipeline/planning-state.ts",

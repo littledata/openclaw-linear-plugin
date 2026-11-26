@@ -21,11 +21,12 @@ import {
   TransitionError,
   removeActiveDispatch,
   pruneCompleted,
+  updateDispatchProgress,
 } from "./dispatch-state.js";
 import { getWorktreeStatus } from "../infra/codex-worktree.js";
 import { containerGitStatus } from "../infra/container-runner.js";
 import { emitDiagnostic } from "../infra/observability.js";
-import type { ActiveDispatch } from "./dispatch-state.js";
+import type { ActiveDispatch, DispatchState } from "./dispatch-state.js";
 
 const INTERVAL_MS = 5 * 60_000; // 5 minutes
 const STALE_THRESHOLD_MS = 2 * 60 * 60_000; // 2 hours
@@ -46,6 +47,29 @@ export function createDispatchService(api: OpenClawPluginApi) {
     id: "linear-dispatch-monitor",
 
     start: async (ctx: ServiceContext) => {
+      // A process restart destroys the in-flight agent turn even though the
+      // ticket container and dispatch metadata survive. Persist that distinction
+      // before hydrating memory: the next AgentSession prompt can then resume
+      // the retained phase instead of waiting forever on a dead run.
+      try {
+        const state = await readDispatchState(statePath);
+        const interrupted = listRestartInterruptedDispatches(state);
+        const pausedAt = new Date().toISOString();
+        for (const dispatch of interrupted) {
+          await updateDispatchProgress(
+            dispatch.issueIdentifier,
+            { status: "paused", pausedAt },
+            statePath,
+          );
+          ctx.logger.warn(
+            `linear-dispatch: paused interrupted ${dispatch.status} dispatch ` +
+            `${dispatch.issueIdentifier} for resumable restart recovery`,
+          );
+        }
+      } catch (err) {
+        ctx.logger.warn(`linear-dispatch: restart recovery failed: ${err}`);
+      }
+
       // Hydrate active sessions on startup
       try {
         const restored = await hydrateFromDispatchState(statePath);
@@ -205,6 +229,19 @@ export function createDispatchService(api: OpenClawPluginApi) {
       ctx.logger.error(`linear-dispatch: tick failed: ${err}`);
     }
   }
+}
+
+/**
+ * Select agent turns that cannot still be alive after a gateway process restart.
+ * Dispatched work has not started yet and paused work is already recoverable, so
+ * only executing implementation/review states are converted to paused.
+ * @param state - persisted dispatch state read during service startup
+ * @returns interrupted implementation/review dispatches
+ */
+export function listRestartInterruptedDispatches(state: DispatchState): ActiveDispatch[] {
+  return Object.values(state.dispatches.active).filter(
+    (dispatch) => dispatch.status === "working" || dispatch.status === "auditing",
+  );
 }
 
 /**

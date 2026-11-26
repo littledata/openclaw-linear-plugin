@@ -9,15 +9,19 @@ describe("buildWorkspacePrompt", () => {
     expect(p).toContain("CORE-1");
     expect(p).toContain("READ-ONLY");
     expect(p).toContain("container_search_code");
+    expect(p).toContain("container_snapshot");
+    expect(p).toContain("container_validate");
     expect(p).toContain("container_clone_repo");
-    expect(p).toContain("NEVER change the ticket's workflow state");
+    expect(p).toMatch(/NEVER change the\s+ticket's workflow state/);
     expect(p).toContain("api: /work/api");
+    expect(p).toContain("Do NOT post ticket comments");
   });
 
   it("always tells the agent to find and read an existing PR + its review comments", () => {
     for (const kind of ["plan-implement", "review", "qa"] as const) {
       const p = buildWorkspacePrompt({ ...base, kind, reviewStyle: "comment" });
       expect(p).toContain("Check for an existing PR FIRST");
+      expect(p).toContain("container_snapshot checks");
       expect(p).toContain("gh pr view");
       expect(p).toContain("pulls/<number>/comments");
       expect(p).toContain("Code Review → In Progress → reassigned");
@@ -28,6 +32,7 @@ describe("buildWorkspacePrompt", () => {
     const p = buildWorkspacePrompt({ ...base, kind: "plan-implement" });
     expect(p).toContain("## Implementing");
     expect(p).toContain("VERIFY");
+    expect(p).toContain("once with container_validate");
     expect(p).toContain("Do NOT push");
     expect(p).not.toContain("## Publishing your review");
   });
@@ -59,6 +64,9 @@ describe("buildWorkspacePrompt", () => {
     expect(p).toContain("INLINE comments");
     expect(p).toContain("pulls/<number>/reviews");
     expect(p).toContain("event=<APPROVE|REQUEST_CHANGES>");
+    expect(p).toContain("Before APPROVE, re-check every unresolved thread");
+    expect(p).toContain("Complete the full code review before considering required checks");
+    expect(p).toContain("must never replace the review");
     expect(p).toContain("REVIEW: pass");
   });
 

@@ -9,6 +9,7 @@
 
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import { resolveDefaultAgent } from "../infra/shared-profiles.js";
+import { apexContextSessionId } from "./apex-context.js";
 import type { GrillQA } from "./grill-state.js";
 
 export interface GrillStep {
@@ -34,6 +35,7 @@ function grillSystemPrompt(chosenRepos: string[]): string {
     ? `The target repository(ies) are ALREADY chosen: ${chosenRepos.join(", ")}. Do NOT ask which repo — that is settled.`
     : "The target repository has been handled separately. Do NOT ask which repo.";
   return [
+    "Use the $grill-me skill for this initial coding intake.",
     "You are running the /grill-me protocol: interview the user BEFORE any code is written,",
     "so the implementer builds the right thing.",
     "",
@@ -86,7 +88,7 @@ export async function runGrillStep(
     const result = await runAgent({
       api,
       agentId: agentId ?? resolveDefaultAgent(api),
-      sessionId: `grill-${issue.identifier}-${Date.now()}`,
+      sessionId: apexContextSessionId(issue.identifier),
       message,
       timeoutMs: 60_000,
     });

@@ -62,6 +62,37 @@ export interface LinearPullRequest {
   status?: string | null;
 }
 
+export interface LinearIssueDetails {
+  id: string;
+  identifier: string;
+  title: string;
+  description: string | null;
+  estimate: number | null;
+  priority: number;
+  state: { id: string; name: string; type: string };
+  creator: { name: string; email: string | null } | null;
+  assignee: { name: string } | null;
+  delegate: { id: string; name: string } | null;
+  labels: { nodes: Array<{ id: string; name: string }> };
+  team: { id: string; key: string; name: string; issueEstimationType: string };
+  comments: { nodes: Array<{ body: string; user: { name: string } | null; createdAt: string }> };
+  project: { id: string; name: string } | null;
+  parent: { id: string; identifier: string } | null;
+  relations: { nodes: Array<{ type: string; relatedIssue: { id: string; identifier: string; title: string } }> };
+  attachments: { nodes: Array<{ id: string; url: string; title: string; sourceType: string | null; metadata: unknown }> };
+  needs: { nodes: Array<{
+    id: string;
+    body: string | null;
+    content: string | null;
+    url: string | null;
+    customer: { id: string; name: string; domains: string[] } | null;
+    attachment: { id: string; url: string; title: string; sourceType: string | null; metadata: unknown } | null;
+  }> };
+  syncedWith: { service: string } | null;
+  asksRequester: { name: string; email: string | null } | null;
+  asksExternalUserRequester: { name: string; email: string | null } | null;
+}
+
 /** Convert Linear's JSON Agent Plan payload into readable context text. */
 export function formatAgentPlan(plan: unknown): string | null {
   if (typeof plan === "string") return plan.trim() || null;
@@ -427,11 +458,16 @@ export class LinearAgentApi {
   async createComment(
     issueId: string,
     body: string,
-    opts?: { createAsUser?: string; displayIconUrl?: string },
+    opts?: {
+      createAsUser?: string;
+      displayIconUrl?: string;
+      createOnSyncedSlackThread?: boolean;
+    },
   ): Promise<string> {
     const input: Record<string, unknown> = { issueId, body };
     if (opts?.createAsUser) input.createAsUser = opts.createAsUser;
     if (opts?.displayIconUrl) input.displayIconUrl = opts.displayIconUrl;
+    if (opts?.createOnSyncedSlackThread) input.createOnSyncedSlackThread = true;
 
     const data = await this.gql<{
       commentCreate: { success: boolean; comment: { id: string } };
@@ -447,24 +483,7 @@ export class LinearAgentApi {
     return data.commentCreate.comment.id;
   }
 
-  async getIssueDetails(issueId: string): Promise<{
-    id: string;
-    identifier: string;
-    title: string;
-    description: string | null;
-    estimate: number | null;
-    state: { name: string; type: string };
-    creator: { name: string; email: string | null } | null;
-    assignee: { name: string } | null;
-    delegate: { id: string; name: string } | null;
-    labels: { nodes: Array<{ id: string; name: string }> };
-    team: { id: string; key: string; name: string; issueEstimationType: string };
-    comments: { nodes: Array<{ body: string; user: { name: string } | null; createdAt: string }> };
-    project: { id: string; name: string } | null;
-    parent: { id: string; identifier: string } | null;
-    relations: { nodes: Array<{ type: string; relatedIssue: { id: string; identifier: string; title: string } }> };
-    attachments: { nodes: Array<{ url: string; title: string; sourceType: string | null }> };
-  }> {
+  async getIssueDetails(issueId: string): Promise<LinearIssueDetails> {
     const data = await this.gql<{ issue: unknown }>(
       `query Issue($id: String!) {
         issue(id: $id) {
@@ -473,7 +492,8 @@ export class LinearAgentApi {
           title
           description
           estimate
-          state { name type }
+          priority
+          state { id name type }
           creator { name email }
           assignee { name }
           delegate { id name }
@@ -489,7 +509,20 @@ export class LinearAgentApi {
           project { id name }
           parent { id identifier }
           relations { nodes { type relatedIssue { id identifier title } } }
-          attachments(first: 50) { nodes { url title sourceType } }
+          attachments(first: 50) { nodes { id url title sourceType metadata } }
+          needs(first: 50) {
+            nodes {
+              id
+              body
+              content
+              url
+              customer { id name domains }
+              attachment { id url title sourceType metadata }
+            }
+          }
+          syncedWith { service }
+          asksRequester { name email }
+          asksExternalUserRequester { name email }
         }
       }`,
       { id: issueId },
@@ -498,6 +531,7 @@ export class LinearAgentApi {
   }
 
   async updateIssue(issueId: string, input: {
+    description?: string;
     estimate?: number;
     labelIds?: string[];
     stateId?: string;

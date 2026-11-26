@@ -1,4 +1,4 @@
-import { loadRawPromptYaml } from "./pipeline.js";
+import { loadPlannerPrompts } from "./prompt-config.js";
 import { runAgent } from "../agent/agent.js";
 import { registerPlanningSession, updatePlanningSession, setPlanningCache, } from "./planning-state.js";
 import { setActivePlannerContext, clearActivePlannerContext, buildPlanSnapshot, auditPlan, } from "../tools/planner-tools.js";
@@ -6,29 +6,6 @@ import { runClaude } from "../tools/claude-tool.js";
 import { runCodex } from "../tools/codex-tool.js";
 import { runGemini } from "../tools/gemini-tool.js";
 import { renderTemplate } from "../infra/template.js";
-// ---------------------------------------------------------------------------
-// Prompt loading
-// ---------------------------------------------------------------------------
-function loadPlannerPrompts(pluginConfig) {
-    const defaults = {
-        system: "You are a product planning specialist. Interview the user about features and create Linear issues.",
-        interview: "Project: {{projectName}}\n\nPlan:\n{{planSnapshot}}\n\nUser said: {{userMessage}}\n\nContinue planning.",
-        audit_prompt: "Run audit_plan for {{projectName}}.",
-        welcome: "Entering planning mode for **{{projectName}}**. What are the main feature areas?",
-        review: "Plan for {{projectName}} passed checks. {{reviewModel}} recommends:\n{{crossModelFeedback}}\n\nReview and suggest changes, then invite the user to approve.",
-    };
-    const parsed = loadRawPromptYaml(pluginConfig);
-    if (parsed?.planner) {
-        return {
-            system: parsed.planner.system ?? defaults.system,
-            interview: parsed.planner.interview ?? defaults.interview,
-            audit_prompt: parsed.planner.audit_prompt ?? defaults.audit_prompt,
-            welcome: parsed.planner.welcome ?? defaults.welcome,
-            review: parsed.planner.review ?? defaults.review,
-        };
-    }
-    return defaults;
-}
 // ---------------------------------------------------------------------------
 // Planning initiation
 // ---------------------------------------------------------------------------

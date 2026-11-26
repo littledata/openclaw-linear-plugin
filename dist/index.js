@@ -9,10 +9,6 @@ import { handleOAuthCallback } from "./src/api/oauth-callback.js";
 import { LinearAgentApi, resolveLinearToken } from "./src/api/linear-api.js";
 import { createDispatchService } from "./src/pipeline/dispatch-service.js";
 import { registerDispatchMethods } from "./src/gateway/dispatch-methods.js";
-import { readDispatchState, lookupSessionMapping, getActiveDispatch, transitionDispatch } from "./src/pipeline/dispatch-state.js";
-import { triggerAudit, processVerdict } from "./src/pipeline/pipeline.js";
-import { markFlowTerminal } from "./src/pipeline/taskflow-bridge.js";
-import { createNotifierFromConfig } from "./src/infra/notify.js";
 import { readPlanningState, setPlanningCache } from "./src/pipeline/planning-state.js";
 import { createPlannerTools } from "./src/tools/planner-tools.js";
 import { registerDispatchCommands } from "./src/infra/commands.js";
@@ -21,14 +17,16 @@ import { readDispatchState as readStateForHook, listActiveDispatches as listActi
 import { startTokenRefreshTimer, stopTokenRefreshTimer } from "./src/infra/token-refresh-timer.js";
 import { reapExpiredContainers, CONTAINER_TTL_MS, repoWorkdir } from "./src/infra/container-runner.js";
 import { codingEnabled } from "./src/pipeline/mode-config.js";
-import { bindAgentRunToIssue, getActiveSessionByIdentifier, unbindAgentRunSession, resolveRequesterIssueIdentifier, } from "./src/pipeline/active-session.js";
+import { bindAgentRunToIssue, getIssueIdentifierForAgentRun, getActiveSessionByIdentifier, unbindAgentRunSession, resolveRequesterIssueIdentifier, } from "./src/pipeline/active-session.js";
 import { ensureAssignmentInPlan, getAssignmentSnapshot, updateAssignmentStatus, } from "./src/pipeline/agent-plan.js";
 import { SubagentActivityRelay, createSubagentActivityRelayState, } from "./src/pipeline/subagent-activity-relay.js";
 import { getContainerRecord } from "./src/infra/container-registry.js";
 import { resolveRole } from "./src/pipeline/roles.js";
 import { buildWorkspacePrompt } from "./src/pipeline/workspace-prompt.js";
 import { completeNativeSubagent, registerNativeSubagent, } from "./src/pipeline/native-subagent-batch.js";
-import { bindSpecialistRuntimeIdentity, completeSpecialistAgentSession, createSpecialistAgentSession, getSpecialistByRuntimeIdentity, } from "./src/pipeline/specialist-agent-session.js";
+import { bindSpecialistRuntimeIdentity, completeSpecialistAgentSession, createSpecialistAgentSession, getSpecialistByRuntimeIdentity, publishSpecialistPlanFromText, } from "./src/pipeline/specialist-agent-session.js";
+import { buildImplementationWorkflowSystemPrompt, enforceImplementationSpawnParams, isImplementationLeadSession, } from "./src/pipeline/implementation-contract.js";
+import { hostCodeToolBlockReason, reviewStateMutationBlockReason, } from "./src/tools/container-tool-policy.js";
 let containerReaperTimer;
 // Embedded/native agents initialise separate plugin runtimes inside the same
 // gateway process. Keep child-to-parent routing and dedupe state process-wide so
@@ -67,47 +65,6 @@ function startContainerReaper(api, pluginConfig) {
     if (typeof containerReaperTimer.unref === "function")
         containerReaperTimer.unref();
 }
-const SUCCESS_STATUSES = new Set(["ok", "success", "completed", "complete", "done", "pass", "passed"]);
-const FAILURE_STATUSES = new Set(["error", "failed", "failure", "timeout", "timed_out", "cancelled", "canceled", "aborted", "unknown"]);
-function parseCompletionSuccess(event) {
-    if (typeof event?.success === "boolean") {
-        return event.success;
-    }
-    const status = typeof event?.status === "string" ? event.status.trim().toLowerCase() : "";
-    if (status) {
-        if (SUCCESS_STATUSES.has(status))
-            return true;
-        if (FAILURE_STATUSES.has(status))
-            return false;
-    }
-    if (typeof event?.error === "string" && event.error.trim().length > 0) {
-        return false;
-    }
-    return true;
-}
-function extractCompletionOutput(event) {
-    if (typeof event?.output === "string" && event.output.trim().length > 0) {
-        return event.output;
-    }
-    if (typeof event?.result === "string" && event.result.trim().length > 0) {
-        return event.result;
-    }
-    const assistantBlocks = (event?.messages ?? [])
-        .filter((m) => m?.role === "assistant")
-        .flatMap((m) => {
-        if (typeof m?.content === "string") {
-            return [m.content];
-        }
-        if (Array.isArray(m?.content)) {
-            return m.content
-                .filter((b) => b?.type === "text" && typeof b?.text === "string")
-                .map((b) => b.text);
-        }
-        return [];
-    })
-        .filter((value) => value.trim().length > 0);
-    return assistantBlocks.join("\n");
-}
 export default function register(api) {
     const pluginConfig = api.pluginConfig;
     // Check token availability (config → env → auth profile store)
@@ -118,7 +75,13 @@ export default function register(api) {
             expiresAt: tokenInfo.expiresAt,
         })
         : null;
-    const subagentActivityRelay = new SubagentActivityRelay(runtimeLinearApi, api.logger, sharedSubagentActivityState);
+    const subagentActivityRelay = new SubagentActivityRelay(runtimeLinearApi, api.logger, sharedSubagentActivityState, {
+        onAssistantText: async (binding, text) => {
+            if (!runtimeLinearApi || !binding.dedicatedSession)
+                return;
+            await publishSpecialistPlanFromText(runtimeLinearApi, binding.agentSessionId, text);
+        },
+    });
     api.agent.events.registerAgentEventSubscription({
         id: "linear-subagent-activity",
         description: "Relay native specialist progress into the parent Linear AgentSession",
@@ -195,98 +158,6 @@ export default function register(api) {
             }
         }
     }).catch((err) => api.logger.warn(`Planning state hydration failed: ${err}`));
-    // ---------------------------------------------------------------------------
-    // Dispatch pipeline v2: notifier + completion lifecycle hooks
-    // ---------------------------------------------------------------------------
-    // Instantiate notifier (Discord, Slack, or both — config-driven)
-    const notify = createNotifierFromConfig(pluginConfig, api.runtime, api);
-    // ---------------------------------------------------------------------------
-    // Typed dispatch completion handler (shared by agent_end + subagent_ended)
-    // ---------------------------------------------------------------------------
-    const handleDispatchCompletion = async (sessionKey, success, output, hookName) => {
-        const statePath = pluginConfig?.dispatchStatePath;
-        const state = await readDispatchState(statePath);
-        const mapping = lookupSessionMapping(state, sessionKey);
-        if (!mapping)
-            return; // Not a dispatch sub-agent
-        const dispatch = getActiveDispatch(state, mapping.dispatchId);
-        if (!dispatch) {
-            api.logger.info(`${hookName}: dispatch ${mapping.dispatchId} no longer active`);
-            return;
-        }
-        // Stale event rejection — only process if attempt matches
-        if (dispatch.attempt !== mapping.attempt) {
-            api.logger.info(`${hookName}: stale event for ${mapping.dispatchId} ` +
-                `(event attempt=${mapping.attempt}, current=${dispatch.attempt})`);
-            return;
-        }
-        // Create Linear API for hook context
-        const tokenInfo = resolveLinearToken(pluginConfig);
-        if (!tokenInfo.accessToken) {
-            api.logger.error(`${hookName}: no Linear access token — cannot process dispatch event`);
-            return;
-        }
-        const linearApi = new LinearAgentApi(tokenInfo.accessToken, {
-            refreshToken: tokenInfo.refreshToken,
-            expiresAt: tokenInfo.expiresAt,
-        });
-        const hookCtx = {
-            api,
-            linearApi,
-            notify,
-            pluginConfig,
-            configPath: statePath,
-        };
-        if (mapping.phase === "worker") {
-            api.logger.info(`${hookName}: worker completed for ${mapping.dispatchId} - triggering audit`);
-            await triggerAudit(hookCtx, dispatch, { success, output }, sessionKey);
-        }
-        else if (mapping.phase === "audit") {
-            api.logger.info(`${hookName}: audit completed for ${mapping.dispatchId} - processing verdict`);
-            await processVerdict(hookCtx, dispatch, { success, output }, sessionKey);
-        }
-    };
-    const escalateDispatchError = async (sessionKey, err, hookName) => {
-        try {
-            const statePath = pluginConfig?.dispatchStatePath;
-            const state = await readDispatchState(statePath);
-            const mapping = sessionKey ? lookupSessionMapping(state, sessionKey) : null;
-            if (mapping) {
-                const dispatch = getActiveDispatch(state, mapping.dispatchId);
-                if (dispatch && dispatch.status !== "done" && dispatch.status !== "stuck" && dispatch.status !== "failed") {
-                    const stuckReason = `Hook error: ${err instanceof Error ? err.message : String(err)}`.slice(0, 500);
-                    await transitionDispatch(mapping.dispatchId, dispatch.status, "stuck", { stuckReason }, statePath);
-                    // Mirror the hook-error escalation into the openclaw task-flow
-                    // registry so the managed flow doesn't sit in "running" forever.
-                    markFlowTerminal(api, dispatch, "failed", stuckReason);
-                    await notify("escalation", {
-                        identifier: dispatch.issueIdentifier,
-                        title: dispatch.issueTitle ?? "Unknown",
-                        status: "stuck",
-                        reason: `Dispatch failed in ${mapping.phase} phase: ${stuckReason}`,
-                    }).catch(() => { });
-                }
-            }
-        }
-        catch (escalateErr) {
-            api.logger.error(`${hookName} escalation also failed: ${escalateErr}`);
-        }
-    };
-    // agent_end — fires when an agent run completes (primary dispatch handler)
-    api.on("agent_end", async (event, ctx) => {
-        const sessionKey = ctx?.sessionKey ?? "";
-        if (!sessionKey)
-            return;
-        try {
-            const output = extractCompletionOutput(event);
-            const success = parseCompletionSuccess(event);
-            await handleDispatchCompletion(sessionKey, success, output, "agent_end");
-        }
-        catch (err) {
-            api.logger.error(`agent_end hook error: ${err}`);
-            await escalateDispatchError(sessionKey, err, "agent_end");
-        }
-    });
     // subagent_spawned — a coding lead (apex) delegated to a specialist subagent.
     // Cross-agent spawns MUST use context:"isolated", which gives the child a fresh
     // session NOT bound to the ticket — so its container_* tools can't resolve the
@@ -310,7 +181,12 @@ export default function register(api) {
             bindAgentRunToIssue(childSessionKey, childAgentId, identifier);
             if (event.runId)
                 bindAgentRunToIssue(event.runId, childAgentId, identifier);
-            const spawnInfo = { identifier, agentId: childAgentId, childSessionKey };
+            const spawnInfo = {
+                identifier,
+                agentId: childAgentId,
+                childSessionKey,
+                implementation: isImplementationLeadSession(ctx?.requesterSessionKey, identifier),
+            };
             spawnedSubagentIssue.set(childSessionKey, spawnInfo);
             if (event.runId)
                 spawnedSubagentIssue.set(event.runId, spawnInfo);
@@ -322,7 +198,7 @@ export default function register(api) {
             let parentAgentSessionId = activeSession?.agentSessionId;
             let issueId = activeSession?.issueId;
             if (!parentAgentSessionId || !issueId) {
-                const state = await readDispatchState(pluginConfig?.dispatchStatePath);
+                const state = await readStateForHook(pluginConfig?.dispatchStatePath);
                 const dispatch = Object.values(state.dispatches.active).find((candidate) => candidate.issueIdentifier === identifier);
                 parentAgentSessionId = dispatch?.agentSessionId;
                 issueId = dispatch?.issueId;
@@ -414,25 +290,57 @@ export default function register(api) {
         subagentActivityRelay.unbind([sessionKey, event.runId]);
         if (!sessionKey)
             return;
-        try {
-            const success = event.outcome === "ok";
-            const output = event.error ?? event.reason ?? "";
-            await handleDispatchCompletion(sessionKey, success, output, "subagent_ended");
-        }
-        catch (err) {
-            api.logger.error(`subagent_ended hook error: ${err}`);
-            await escalateDispatchError(sessionKey, err, "subagent_ended");
-        }
     });
     // Spawned specialists execute as separate OpenClaw sessions, outside the
     // parent's runAgent streaming callbacks. Relay their dynamic tool lifecycle
     // through the global hooks. The relay filters strictly to child session/run
     // ids registered by subagent_spawned, so parent tool cards are not duplicated.
     api.on("before_tool_call", async (event, ctx) => {
+        const identifier = getIssueIdentifierForAgentRun(ctx?.sessionId, ctx?.sessionKey, ctx?.agentId);
+        if (!identifier)
+            return;
+        const reason = hostCodeToolBlockReason(event.toolName ?? "") ??
+            reviewStateMutationBlockReason(event.toolName ?? "", (event.params ?? {}), ctx?.agentId);
+        if (!reason)
+            return;
+        api.logger.warn(`Blocked host code tool ${event.toolName} for ${identifier}; ticket code is container-only`);
+        return { block: true, blockReason: reason };
+    });
+    api.on("before_tool_call", async (event, ctx) => {
         await subagentActivityRelay.toolStarted(event, ctx);
     });
     api.on("after_tool_call", async (event, ctx) => {
         await subagentActivityRelay.toolFinished(event, ctx);
+    });
+    // Native isolated children do not inherit Apex's injected system prompt.
+    // Rewrite every implementation spawn at the tool boundary so its task carries
+    // the same immutable commit-ownership contract, regardless of what Apex wrote.
+    api.on("before_tool_call", async (event, ctx) => {
+        if (event.toolName !== "sessions_spawn")
+            return;
+        const requesterSessionKey = ctx?.sessionKey ?? ctx?.sessionId ?? "";
+        const identifier = resolveRequesterIssueIdentifier(requesterSessionKey);
+        if (!identifier || !isImplementationLeadSession(requesterSessionKey, identifier))
+            return;
+        const params = (event.params ?? {});
+        const childAgentId = typeof params.agentId === "string"
+            ? params.agentId
+            : typeof params.agent_id === "string"
+                ? params.agent_id
+                : "";
+        const role = resolveRole(childAgentId);
+        if (!role || role.kind !== "implement")
+            return;
+        const record = getContainerRecord(identifier);
+        const branch = record?.branch ?? identifier;
+        api.logger.info(`sessions_spawn: enforcing implementation contract for ${childAgentId} on ${identifier}`);
+        return {
+            params: enforceImplementationSpawnParams(params, {
+                identifier,
+                branch,
+                roleLabel: role.label,
+            }),
+        };
     });
     // Persisted assistant messages provide an event-driven replacement for
     // transcript polling. Only visible text blocks are relayed; thinking and
@@ -457,79 +365,7 @@ export default function register(api) {
             ]);
         }
     });
-    // session_start — track dispatch session lifecycle
-    api.on("session_start", async (event, ctx) => {
-        const sessionKey = ctx?.sessionKey ?? event?.sessionKey ?? "";
-        if (!sessionKey)
-            return;
-        try {
-            const statePath = pluginConfig?.dispatchStatePath;
-            const state = await readDispatchState(statePath);
-            const mapping = lookupSessionMapping(state, sessionKey);
-            if (mapping) {
-                api.logger.info(`session_start: dispatch ${mapping.dispatchId} phase=${mapping.phase} session started`);
-            }
-        }
-        catch {
-            // Never block session start for telemetry
-        }
-    });
-    // session_end — log dispatch session duration for observability
-    api.on("session_end", async (event, ctx) => {
-        const sessionKey = ctx?.sessionKey ?? event?.sessionKey ?? "";
-        if (!sessionKey)
-            return;
-        try {
-            const statePath = pluginConfig?.dispatchStatePath;
-            const state = await readDispatchState(statePath);
-            const mapping = lookupSessionMapping(state, sessionKey);
-            if (mapping) {
-                const durationSec = event.durationMs ? Math.round(event.durationMs / 1000) : "?";
-                api.logger.info(`session_end: dispatch ${mapping.dispatchId} phase=${mapping.phase} ` +
-                    `messages=${event.messageCount} duration=${durationSec}s`);
-            }
-        }
-        catch {
-            // Never block session end for telemetry
-        }
-    });
-    // after_compaction — log when dispatch sessions compact (visibility into context pressure)
-    api.on("after_compaction", async (event, ctx) => {
-        const sessionKey = ctx?.sessionKey ?? "";
-        if (!sessionKey)
-            return;
-        try {
-            const statePath = pluginConfig?.dispatchStatePath;
-            const state = await readDispatchState(statePath);
-            const mapping = lookupSessionMapping(state, sessionKey);
-            if (mapping) {
-                api.logger.warn(`after_compaction: dispatch ${mapping.dispatchId} phase=${mapping.phase} ` +
-                    `compacted ${event.compactedCount} messages (${event.messageCount} remaining)`);
-            }
-        }
-        catch {
-            // Never block compaction pipeline
-        }
-    });
-    // before_reset — clean up dispatch tracking when a session is reset
-    api.on("before_reset", async (event, ctx) => {
-        const sessionKey = ctx?.sessionKey ?? "";
-        if (!sessionKey)
-            return;
-        try {
-            const statePath = pluginConfig?.dispatchStatePath;
-            const state = await readDispatchState(statePath);
-            const mapping = lookupSessionMapping(state, sessionKey);
-            if (mapping) {
-                api.logger.warn(`before_reset: dispatch ${mapping.dispatchId} phase=${mapping.phase} session reset ` +
-                    `(reason: ${event.reason ?? "unknown"})`);
-            }
-        }
-        catch {
-            // Never block reset
-        }
-    });
-    api.logger.info("Dispatch lifecycle hooks registered: agent_end, subagent_spawned, subagent_ended, session_start, session_end, after_compaction, before_reset");
+    api.logger.info("Dispatch lifecycle hooks registered: subagent_spawned, subagent_ended, tool activity, and assistant messages");
     // Inject recent dispatch history as context for worker/audit agents, and the
     // per-ticket container briefing for cross-agent (isolated) subagents.
     api.on("before_prompt_build", async (_event, ctx) => {
@@ -546,11 +382,25 @@ export default function register(api) {
                 const persona = role ? `You are ${role.label}, ${role.summary}\n\n` : "";
                 const progressVisibility = [
                     "LINEAR PROGRESS VISIBILITY: Your visible commentary is relayed live to the parent Linear AgentSession.",
-                    "Before your first tool call, publish a short numbered plan for your delegated slice.",
+                    "Before your first tool call, your first visible response MUST be headed `Plan:` and contain only a short numbered, step-by-step plan for your delegated slice.",
+                    "Choose the concrete steps yourself from Apex's goal and handoff context; include the files or symbols you will inspect/change and how you will validate the result.",
+                    "That response becomes this specialist AgentSession's checklist, so do not preface it with commentary or copy Apex's wording verbatim.",
                     "After every few tool batches, publish one concise progress update with the finding so far and next step.",
                     "Use visible commentary only; never expose private chain-of-thought or hidden reasoning.",
                 ].join(" ");
-                return { prependSystemContext: `${persona}${briefing}\n\n${progressVisibility}` };
+                const implementationContract = spawned.implementation
+                    ? buildImplementationWorkflowSystemPrompt({
+                        identifier: spawned.identifier,
+                        branch: rec?.branch ?? spawned.identifier,
+                        audience: "specialist",
+                        roleLabel: role?.label ?? spawned.agentId,
+                    })
+                    : "";
+                return {
+                    prependSystemContext: [persona + briefing, implementationContract, progressVisibility]
+                        .filter(Boolean)
+                        .join("\n\n"),
+                };
             }
             if (!sessionKey.startsWith("linear-worker-") && !sessionKey.startsWith("linear-audit-"))
                 return;

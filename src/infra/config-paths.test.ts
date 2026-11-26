@@ -8,13 +8,6 @@ import { homedir } from "node:os";
 
 // ── Mocks for webhook.ts imports ──────────────────────────────────
 
-vi.mock("../pipeline/pipeline.js", () => ({
-  runPlannerStage: vi.fn().mockResolvedValue("mock plan"),
-  runFullPipeline: vi.fn().mockResolvedValue(undefined),
-  resumePipeline: vi.fn().mockResolvedValue(undefined),
-  spawnWorker: vi.fn().mockResolvedValue(undefined),
-}));
-
 vi.mock("../api/linear-api.js", () => ({
   LinearAgentApi: class MockLinearAgentApi {
     emitActivity = vi.fn().mockResolvedValue(undefined);

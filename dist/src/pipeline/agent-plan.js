@@ -9,22 +9,29 @@ function normalizeKey(id) {
     const parts = raw.split(/[:/]/);
     return parts[parts.length - 1] || raw;
 }
+/** Remove a model-repeated specialist label before the renderer adds it. */
+function normalizeAssignmentTask(label, task) {
+    const normalized = task.trim();
+    const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const withoutLabel = normalized
+        .replace(new RegExp(`^${escapedLabel}\\s*(?:—|–|-|:)\\s*`, "i"), "")
+        .trim();
+    return withoutLabel || normalized;
+}
 /**
- * Builds and pushes a Linear agent-session plan for one dispatch. Phases are
- * top-level rows; each specialist assignment nests under its phase, and its
- * steps nest under it. Each `flush()` replaces the entire plan (Linear requires
- * full replacement).
+ * Builds and pushes a Linear AgentSession plan for one dispatch. Apex sessions
+ * show only its validated specialist assignments and final review. Other phase
+ * types retain the legacy flattened representation. Each `flush()` replaces the
+ * entire plan (Linear requires full replacement).
  */
 export class SessionPlan {
     opts;
     phases = [];
-    /** When set, the plan shows only this single placeholder row (e.g. while Apex
-     *  is still preparing the plan) and hides the phase/assignment tree. */
-    preparing = null;
     /** Implement phase rendered as Apex orchestration stages instead of one
      * opaque "Implement" row. */
     apexPhaseIndex = null;
-    apexPlanningStatus = "pending";
+    /** Remains false until Apex's model output has passed plan validation. */
+    apexPlanReady = false;
     apexReviewStatus = "pending";
     /**
      * @param opts - Linear API handle, target session id, enable flag, logger
@@ -44,26 +51,14 @@ export class SessionPlan {
         this.phases = labels.map((label) => ({ label, status: "pending", assignments: [] }));
     }
     /**
-     * Render one phase as Apex's explicit orchestration lifecycle: formulate the
-     * plan, wait for each specialist, then review their combined work.
+     * Render one phase as Apex's explicit orchestration lifecycle once its model
+     * has produced validated specialist assignments.
      * @param index - the plan-implement phase index
      */
     configureApexOrchestration(index) {
         this.apexPhaseIndex = index;
-        this.apexPlanningStatus = "inProgress";
+        this.apexPlanReady = false;
         this.apexReviewStatus = "pending";
-    }
-    /**
-     * Show a single placeholder row instead of the tree (e.g. "Apex is preparing
-     * the plan…") until the real plan is ready. Cleared by `clearPreparing()`.
-     * @param message - the placeholder row text
-     */
-    setPreparing(message) {
-        this.preparing = message;
-    }
-    /** Reveal the phase/assignment tree, dropping any preparing placeholder. */
-    clearPreparing() {
-        this.preparing = null;
     }
     /**
      * Set a phase row's status by its index in the phase list.
@@ -78,19 +73,16 @@ export class SessionPlan {
         if (index !== this.apexPhaseIndex)
             return;
         if (status === "completed") {
-            this.apexPlanningStatus = "completed";
             this.apexReviewStatus = "completed";
         }
         else if (status === "canceled") {
-            if (this.apexPlanningStatus !== "completed")
-                this.apexPlanningStatus = "canceled";
             if (this.apexReviewStatus !== "completed")
                 this.apexReviewStatus = "canceled";
         }
     }
     /**
-     * Attach (replace) the specialist assignments — each with its own steps —
-     * nested under a phase.
+     * Attach (replace) validated specialist assignments. Their internal steps are
+     * retained for child handoff but omitted from Apex's visible checklist.
      * @param index - phase index to nest under
      * @param assignments - specialist rows (key + label + ordered steps)
      */
@@ -101,12 +93,12 @@ export class SessionPlan {
         node.assignments = assignments.map((a) => ({
             key: normalizeKey(a.key),
             label: a.label,
-            task: a.task || a.steps[0] || `${a.label} assignment`,
+            task: normalizeAssignmentTask(a.label, a.task || a.steps[0] || `${a.label} assignment`),
             status: "pending",
             steps: a.steps.map((content) => ({ content, status: "pending" })),
         }));
         if (index === this.apexPhaseIndex)
-            this.apexPlanningStatus = "completed";
+            this.apexPlanReady = true;
     }
     /**
      * Update one specialist assignment's status (and cascade to its steps) by its
@@ -162,30 +154,27 @@ export class SessionPlan {
                 this.apexReviewStatus = "canceled";
         }
     }
-    /** Flatten the three-level model into Linear's flat, prefixed step list. */
+    /** Flatten the current model into Linear's plan rows. */
     toSteps() {
-        if (this.preparing && this.apexPhaseIndex === null) {
-            return [{ content: this.preparing, status: "inProgress" }];
+        if (this.apexPhaseIndex !== null) {
+            if (!this.apexPlanReady)
+                return [];
+            const phase = this.phases[this.apexPhaseIndex];
+            if (!phase)
+                return [];
+            return [
+                ...phase.assignments.map((assignment) => ({
+                    content: `${assignment.label} — ${assignment.task}`,
+                    status: assignment.status,
+                })),
+                {
+                    content: "Apex — Review specialist work and validate the combined change",
+                    status: this.apexReviewStatus,
+                },
+            ];
         }
         const steps = [];
-        for (const [phaseIndex, phase] of this.phases.entries()) {
-            if (phaseIndex === this.apexPhaseIndex) {
-                steps.push({ content: "Formulate plan", status: this.apexPlanningStatus });
-                for (const assignment of phase.assignments) {
-                    steps.push({
-                        content: `Wait for ${assignment.label} — ${assignment.task}`,
-                        status: assignment.status,
-                    });
-                    for (const step of assignment.steps) {
-                        steps.push({ content: `${STEP_PREFIX}${step.content}`, status: step.status });
-                    }
-                }
-                steps.push({
-                    content: "Apex reviews specialist work and validates the combined change",
-                    status: this.apexReviewStatus,
-                });
-                continue;
-            }
+        for (const phase of this.phases) {
             steps.push({ content: phase.label, status: phase.status });
             for (const assignment of phase.assignments) {
                 steps.push({ content: `${ASSIGNMENT_PREFIX}${assignment.label}`, status: assignment.status });
@@ -233,13 +222,18 @@ export class SessionPlan {
             status: "pending",
             steps: assignment.steps.map((content) => ({ content, status: "pending" })),
         });
+        if (index === this.apexPhaseIndex)
+            this.apexPlanReady = true;
     }
     /** Push the current plan to Linear (full replacement). Best-effort. */
     async flush() {
         if (!this.active)
             return;
+        const plan = this.toSteps();
+        if (!plan.length)
+            return;
         try {
-            await this.opts.linearApi.updateSession(this.opts.agentSessionId, { plan: this.toSteps() });
+            await this.opts.linearApi.updateSession(this.opts.agentSessionId, { plan });
         }
         catch (err) {
             this.opts.logger?.warn(`[agent-plan] could not update session plan: ${err}`);

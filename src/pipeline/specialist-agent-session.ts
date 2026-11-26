@@ -29,7 +29,10 @@ export interface SpecialistSessionRecord {
   agentLabel: string;
   childSessionKey: string;
   task: string;
+  /** Apex's private implementation handoff; supplied to the child prompt. */
   steps: string[];
+  /** Detailed checklist authored by the specialist in its first visible reply. */
+  publishedPlan?: string[];
   active: boolean;
 }
 
@@ -43,27 +46,68 @@ const pendingByIssue = new Map<string, PendingCreation[]>();
 const creationChains = new Map<string, Promise<void>>();
 
 function childPlan(
-  record: Pick<SpecialistSessionRecord, "task" | "steps">,
+  steps: string[],
   state: "running" | "complete" | "canceled",
 ): Array<{ content: string; status: string }> {
   const terminal = state !== "running";
   const terminalStatus = state === "complete" ? "completed" : "canceled";
-  const work = record.steps.length ? record.steps : [record.task];
-  return [
-    { content: "Understand the delegated assignment", status: "completed" },
-    ...work.map((content, index) => ({
-      content,
-      status: terminal ? terminalStatus : index === 0 ? "inProgress" : "pending",
-    })),
-    {
-      content: "Validate the result and report back to Apex",
-      status: terminal ? terminalStatus : "pending",
-    },
-  ];
+  return steps.map((content, index) => ({
+    content,
+    status: terminal ? terminalStatus : index === 0 ? "inProgress" : "pending",
+  }));
 }
 
 /**
- * Create a Linear AgentSession for a spawned specialist and seed its own plan.
+ * Parse the specialist's explicit first-response plan. Requiring a `Plan`
+ * heading prevents ordinary progress bullets from accidentally replacing the
+ * AgentSession checklist.
+ * @param text - visible specialist response
+ * @returns ordered plan items, or an empty list when no explicit plan exists
+ */
+export function parseSpecialistPlan(text: string): string[] {
+  const lines = text.split(/\r?\n/);
+  const heading = lines.findIndex((line) => /^\s{0,3}(?:#{1,3}\s*)?plan\s*:?\s*$/i.test(line));
+  if (heading >= 0) {
+    const steps: string[] = [];
+    for (const line of lines.slice(heading + 1)) {
+      const match = line.match(/^\s*(?:\d+[.)]|[-*])\s+(?:\[[ xX]\]\s*)?(.+?)\s*$/);
+      if (!match) {
+        if (steps.length && line.trim()) break;
+        continue;
+      }
+      const content = match[1]
+        .replace(/\*\*/g, "")
+        .trim();
+      if (content) steps.push(content);
+      if (steps.length >= 10) break;
+    }
+    if (steps.length >= 2) return steps;
+  }
+
+  // Some models keep their first visible response on one line, for example:
+  // "Started the task. Plan: 1. Inspect the PR 2. Update config 3. Validate".
+  // The plan is still specialist-authored and structurally unambiguous, so
+  // accept it instead of leaving the child AgentSession without a checklist.
+  const inlinePlan = /(?:^|\s)(?:#{1,3}\s*)?plan\s*:\s*/i.exec(text);
+  if (!inlinePlan) return [];
+  const bodyStart = inlinePlan.index + inlinePlan[0].length;
+  const body = text.slice(bodyStart);
+  const markers = [...body.matchAll(/(?:^|\s)(\d{1,2})[.)]\s+/g)];
+  if (markers.length < 2) return [];
+  return markers
+    .slice(0, 10)
+    .map((marker, index, all) => {
+      const start = (marker.index ?? 0) + marker[0].length;
+      const end = all[index + 1]?.index ?? body.length;
+      return body.slice(start, end).replace(/\*\*/g, "").trim();
+    })
+    .filter(Boolean);
+}
+
+/**
+ * Create a Linear AgentSession for a spawned specialist. The session starts
+ * without a checklist; the specialist publishes its own plan in its first
+ * visible response.
  * The pending marker is installed before the mutation so the resulting
  * `created` webhook cannot accidentally start another Apex pipeline.
  * @param api - authenticated Linear API
@@ -108,9 +152,6 @@ export async function createSpecialistAgentSession(
     await api.emitActivity(record.agentSessionId, {
       type: "thought",
       body: `${record.agentLabel} started this delegated task from Apex:\n\n${record.task}`,
-    }).catch(() => {});
-    await api.updateSession(record.agentSessionId, {
-      plan: childPlan(record, "running"),
     }).catch(() => {});
     return record;
   } finally {
@@ -169,6 +210,30 @@ export function getSpecialistByRuntimeIdentity(
 }
 
 /**
+ * Publish a specialist-authored numbered plan to its Linear AgentSession once.
+ * Later progress messages cannot replace the original checklist.
+ * @param api - authenticated Linear API
+ * @param agentSessionId - child Linear AgentSession id
+ * @param text - visible assistant response that may contain a plan
+ * @returns true when a new plan was accepted and published
+ */
+export async function publishSpecialistPlanFromText(
+  api: SpecialistSessionApi,
+  agentSessionId: string,
+  text: string,
+): Promise<boolean> {
+  const record = byLinearSession.get(agentSessionId);
+  if (!record || record.publishedPlan?.length) return false;
+  const plan = parseSpecialistPlan(text);
+  if (!plan.length) return false;
+  record.publishedPlan = plan;
+  await api.updateSession(record.agentSessionId, {
+    plan: childPlan(plan, "running"),
+  }).catch(() => {});
+  return true;
+}
+
+/**
  * Complete the specialist's own plan/session and keep the record for history
  * and late prompted-webhook classification.
  * @param api - authenticated Linear API
@@ -181,9 +246,11 @@ export async function completeSpecialistAgentSession(
   success: boolean,
 ): Promise<void> {
   record.active = false;
-  await api.updateSession(record.agentSessionId, {
-    plan: childPlan(record, success ? "complete" : "canceled"),
-  }).catch(() => {});
+  if (record.publishedPlan?.length) {
+    await api.updateSession(record.agentSessionId, {
+      plan: childPlan(record.publishedPlan, success ? "complete" : "canceled"),
+    }).catch(() => {});
+  }
   await api.completeSession(
     record.agentSessionId,
     success

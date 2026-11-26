@@ -1,4 +1,12 @@
 interface:
   display_name: "Sift Triage"
-  short_description: "Triage and investigate Littledata tickets"
-  default_prompt: "Use $sift-triage to investigate and triage this Littledata ticket."
+  short_description: "Expert duplicate-aware CORE and EXP triage"
+  default_prompt: "Use $sift-triage to investigate and enrich this Littledata ticket, then return one concise Customer Support-facing conclusion."
+
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "linear"
+      description: "Read CORE and EXP issues, metadata, relations, and customer needs"
+      transport: "streamable_http"
+      url: "https://mcp.linear.app/mcp"

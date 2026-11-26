@@ -338,6 +338,41 @@ export async function updateDispatchProgress(issueIdentifier, updates, configPat
     }
 }
 /**
+ * Persist a ticket-wide branch rename across the active dispatch and every
+ * repository worktree tracked by it. The caller performs the GitHub/container
+ * rename first and uses this as the durable commit point for orchestration
+ * metadata.
+ * @param issueIdentifier - Linear issue identifier
+ * @param branch - new ticket branch
+ * @param agentSessionId - optional AgentSession that performed the maintenance
+ * @param configPath - optional dispatch-state file path
+ * @returns the updated dispatch, or null when no active dispatch exists
+ */
+export async function updateDispatchBranch(issueIdentifier, branch, agentSessionId, configPath) {
+    const filePath = resolveStatePath(configPath);
+    await acquireLock(filePath);
+    try {
+        const data = await readDispatchState(configPath);
+        const dispatch = data.dispatches.active[issueIdentifier];
+        if (!dispatch)
+            return null;
+        dispatch.branch = branch;
+        if (dispatch.worktrees) {
+            dispatch.worktrees = dispatch.worktrees.map((worktree) => ({
+                ...worktree,
+                branch,
+            }));
+        }
+        if (agentSessionId)
+            dispatch.agentSessionId = agentSessionId;
+        await writeDispatchState(filePath, data);
+        return dispatch;
+    }
+    finally {
+        await releaseLock(filePath);
+    }
+}
+/**
  * Persist a new task-flow revision back to the active dispatch record so
  * subsequent bridge calls see the up-to-date `expectedRevision`. Best-effort:
  * silently no-ops when the dispatch is no longer active or has no flow id.

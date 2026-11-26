@@ -14,9 +14,13 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, write
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-/** Default install root: `<workspace-coding>/skills/tonone`. */
-export function defaultSkillsInstallDir() {
-    return join(homedir(), ".openclaw", "workspace-coding", "skills", "tonone");
+/**
+ * Resolve the default Tonone skill install root for an OpenClaw workspace.
+ * @param workspace - active profile workspace; falls back to the legacy coding workspace
+ * @returns `<workspace>/skills/tonone`
+ */
+export function defaultSkillsInstallDir(workspace) {
+    return join(workspace ?? join(homedir(), ".openclaw", "workspace-coding"), "skills", "tonone");
 }
 /** Locate skills shipped inside this npm package in source and compiled layouts. */
 export function defaultBundledSkillsDir() {
@@ -111,13 +115,21 @@ export function installSkills(sourceDir, roster, installDir = defaultSkillsInsta
             if (seen.has(skill))
                 continue;
             seen.add(skill);
-            const srcSkillDir = agent.source === "bundled"
+            const primarySkillDir = agent.source === "bundled"
                 ? join(bundledSkillsDir, skill)
                 : join(sourceDir, "team", agent.tononeAgent, "skills", skill);
+            const sharedTononeSkillDir = join(sourceDir, "skills", skill);
+            // Tonone-backed agents may also bind package-owned workflow skills. This
+            // lets Apex receive `grill-me` without forking its upstream persona or
+            // copying the skill into the Tonone checkout.
+            const bundledFallbackDir = join(bundledSkillsDir, skill);
+            const srcSkillDir = [primarySkillDir, sharedTononeSkillDir, bundledFallbackDir]
+                .find((candidate) => existsSync(join(candidate, "SKILL.md")))
+                ?? bundledFallbackDir;
             const srcSkillMd = join(srcSkillDir, "SKILL.md");
             if (!existsSync(srcSkillMd)) {
                 missing.push(skill);
-                logger?.warn(`[provision] skill not found in ${agent.source === "bundled" ? "bundle" : "source"}: ${agent.tononeAgent}/${skill}`);
+                logger?.warn(`[provision] skill not found in source or bundle: ${agent.tononeAgent}/${skill}`);
                 continue;
             }
             const destSkillDir = join(installDir, skill);

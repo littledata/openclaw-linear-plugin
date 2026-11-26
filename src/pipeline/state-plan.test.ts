@@ -2,20 +2,12 @@ import { describe, it, expect } from "vitest";
 import {
   resolveStatePlan,
   resolveTargetState,
-  orchestrationMode,
   isReviewOnlyPlan,
+  statePlanCompletionMessage,
+  statePlanStartMessage,
+  statePlanTitle,
   type StatePlan,
 } from "./state-plan.js";
-
-describe("orchestrationMode", () => {
-  it("defaults to single", () => {
-    expect(orchestrationMode()).toBe("single");
-    expect(orchestrationMode({})).toBe("single");
-  });
-  it("returns stateplan when configured", () => {
-    expect(orchestrationMode({ orchestrationMode: "stateplan" })).toBe("stateplan");
-  });
-});
 
 describe("isReviewOnlyPlan", () => {
   it("distinguishes review/QA plans from implementation plans", () => {
@@ -29,6 +21,8 @@ describe("isReviewOnlyPlan", () => {
 describe("resolveStatePlan — built-in matchers", () => {
   it("maps In Progress → implement", () => {
     const p = resolveStatePlan({ name: "In Progress", type: "started" })!;
+    expect(p.title).toBe("implementation");
+    expect(p.remediationTitle).toBe("code review remediation");
     expect(p.phases).toEqual([{ type: "plan-implement", agentId: "apex", kind: "plan-implement" }]);
     expect(p.onSuccess?.names).toContain("In Review");
     expect(p.onFailure?.names).toContain("In Progress");
@@ -42,10 +36,21 @@ describe("resolveStatePlan — built-in matchers", () => {
 
   it("maps In Review → code-review gates (checked before implement)", () => {
     const p = resolveStatePlan({ name: "In Review", type: "started" })!;
-    expect(p.phases.map((x) => x.agentId)).toEqual(["apex-reviewer", "warden"]);
+    expect(p.phases.map((x) => x.agentId)).toEqual(["apex-reviewer"]);
     expect(p.phases.every((x) => x.gate)).toBe(true);
-    expect(p.onSuccess?.names).toContain("QA");
+    expect(p.onSuccess).toBeNull();
     expect(p.onFailure?.names).toContain("In Progress");
+  });
+
+  it("never falls back to an arbitrary started state for built-in transitions", () => {
+    const implementation = resolveStatePlan({ name: "In Progress", type: "started" })!;
+    const review = resolveStatePlan({ name: "Code Review", type: "started" })!;
+    const qa = resolveStatePlan({ name: "QA", type: "started" })!;
+
+    expect(implementation.onSuccess?.type).toBeUndefined();
+    expect(implementation.onFailure?.type).toBeUndefined();
+    expect(review.onFailure?.type).toBeUndefined();
+    expect(qa.onFailure?.type).toBeUndefined();
   });
 
   it("maps QA → proof (checked before implement even though type=started)", () => {
@@ -54,9 +59,22 @@ describe("resolveStatePlan — built-in matchers", () => {
     expect(p.onSuccess?.names).toContain("Done");
   });
 
-  it("returns null for Done / unmatched", () => {
+  it("returns null for terminal, backlog, and post-review started states", () => {
     expect(resolveStatePlan({ name: "Done", type: "completed" })).toBeNull();
     expect(resolveStatePlan({ name: "Canceled", type: "canceled" })).toBeNull();
+    expect(resolveStatePlan({ name: "Backlog", type: "backlog" })).toBeNull();
+    expect(resolveStatePlan({ name: "Ready to deploy", type: "started" })).toBeNull();
+    expect(resolveStatePlan({ name: "Deployed", type: "started" })).toBeNull();
+  });
+
+  it("keeps explicit implementation states routable", () => {
+    expect(resolveStatePlan({ name: "Ready", type: "started" })?.stateLabel).toContain("implement");
+    expect(resolveStatePlan({ name: "Ready for development", type: "started" })?.stateLabel).toContain(
+      "implement",
+    );
+    expect(resolveStatePlan({ name: "In development", type: "started" })?.stateLabel).toContain(
+      "implement",
+    );
   });
 });
 
@@ -64,6 +82,8 @@ describe("resolveStatePlan — config override", () => {
   const cfg = {
     statePlans: {
       "in progress": {
+        title: "delivery",
+        remediationTitle: "review correction",
         phases: ["plan-implement", "warden"],
         onSuccess: "Ready for Review",
         onFailure: ["Coding", "In Progress"],
@@ -84,6 +104,8 @@ describe("resolveStatePlan — config override", () => {
     expect(p.onSuccess?.names).toEqual(["Ready for Review"]);
     expect(p.onFailure?.names).toEqual(["Coding", "In Progress"]);
     expect(p.clearDelegate).toBe(false);
+    expect(p.title).toBe("delivery");
+    expect(p.remediationTitle).toBe("review correction");
   });
 
   it("adds a plan for a custom state name", () => {
@@ -105,6 +127,45 @@ describe("resolveStatePlan — config override", () => {
       { statePlans: { "In Progress": { phases: [] } } },
     )!;
     expect(p.phases[0].type).toBe("plan-implement");
+  });
+});
+
+describe("state-plan lifecycle messages", () => {
+  const implementation = resolveStatePlan({ name: "In Progress", type: "started" })!;
+  const review = resolveStatePlan({ name: "In Code Review", type: "started" })!;
+
+  it("uses configured titles without exposing state labels or Linear state names", () => {
+    expect(statePlanStartMessage(implementation, "CORE-1525")).toBe(
+      "Starting implementation for CORE-1525.",
+    );
+    expect(statePlanStartMessage(implementation, "CORE-1525", {
+      reviewRemediation: true,
+      linkedPullRequests: 1,
+    })).toBe(
+      "Starting code review remediation for CORE-1525 against 1 linked PR(s).",
+    );
+    expect(statePlanStartMessage(review, "CORE-1525", {
+      linkedPullRequests: 1,
+    })).toBe("Starting code review for CORE-1525 against 1 linked PR(s).");
+  });
+
+  it("formats completion with an optional workflow transition", () => {
+    expect(statePlanCompletionMessage(implementation, {
+      movedTo: "In Code Review",
+    })).toBe(
+      "Completed implementation - all phases passed. Moved to In Code Review.",
+    );
+    expect(statePlanCompletionMessage(review)).toBe(
+      "Completed code review - all phases passed.",
+    );
+  });
+
+  it("humanizes legacy state labels when no title was configured", () => {
+    expect(statePlanTitle({
+      stateLabel: "release-audit (Custom State)",
+      phases: [],
+      onSuccess: null,
+    })).toBe("release audit");
   });
 });
 

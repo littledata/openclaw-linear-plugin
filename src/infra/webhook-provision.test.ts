@@ -22,7 +22,14 @@ function makeWebhook(overrides?: Record<string, unknown>) {
     label: WEBHOOK_LABEL,
     url: TEST_URL,
     enabled: true,
-    resourceTypes: ["Comment", "Issue"],
+    resourceTypes: [
+      "AgentSessionEvent",
+      "AppUserNotification",
+      "Comment",
+      "Issue",
+      "Attachment",
+      "CustomerNeed",
+    ],
     allPublicTeams: true,
     team: null,
     createdAt: "2026-01-01T00:00:00Z",
@@ -43,8 +50,15 @@ function makeMockApi(overrides?: Record<string, unknown>) {
 // ── Tests ──────────────────────────────────────────────────────────
 
 describe("REQUIRED_RESOURCE_TYPES", () => {
-  it("contains exactly Comment and Issue", () => {
-    expect([...REQUIRED_RESOURCE_TYPES]).toEqual(["Comment", "Issue"]);
+  it("contains issue activity and asynchronous Asks context", () => {
+    expect([...REQUIRED_RESOURCE_TYPES]).toEqual([
+      "AgentSessionEvent",
+      "AppUserNotification",
+      "Comment",
+      "Issue",
+      "Attachment",
+      "CustomerNeed",
+    ]);
   });
 });
 
@@ -89,14 +103,16 @@ describe("getWebhookStatus", () => {
     expect(status!.issues.some((i) => i.includes("missing event type: Issue"))).toBe(true);
   });
 
-  it("reports unnecessary event types", async () => {
+  it("allows additional event types selected by the operator", async () => {
     const api = makeMockApi({
       listWebhooks: vi.fn().mockResolvedValue([
-        makeWebhook({ resourceTypes: ["Comment", "Issue", "User"] }),
+        makeWebhook({
+          resourceTypes: [...REQUIRED_RESOURCE_TYPES, "User"],
+        }),
       ]),
     });
     const status = await getWebhookStatus(api, TEST_URL);
-    expect(status!.issues.some((i) => i.includes("unnecessary event types: User"))).toBe(true);
+    expect(status!.issues).toEqual([]);
   });
 });
 
@@ -144,10 +160,19 @@ describe("provisionWebhook", () => {
     expect(result.webhookId).toBe("wh-1");
     expect(result.changes).toBeDefined();
     expect(result.changes!.some((c) => c.includes("enabled"))).toBe(true);
-    expect(result.changes!.some((c) => c.includes("removed event types"))).toBe(true);
+    expect(result.changes!.some((c) => c.includes("added event types"))).toBe(true);
     expect(api.updateWebhook).toHaveBeenCalledWith("wh-1", expect.objectContaining({
       enabled: true,
-      resourceTypes: [...REQUIRED_RESOURCE_TYPES],
+      resourceTypes: [
+        "Comment",
+        "Issue",
+        "User",
+        "Customer",
+        "AgentSessionEvent",
+        "AppUserNotification",
+        "Attachment",
+        "CustomerNeed",
+      ],
     }));
   });
 

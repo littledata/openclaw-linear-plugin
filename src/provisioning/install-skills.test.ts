@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  defaultSkillsInstallDir,
   parseFrontmatter,
   installSkills,
   listInstalledSkills,
@@ -125,5 +126,55 @@ describe("installSkills", () => {
     expect(result.installed).toEqual(["sift-triage"]);
     expect(result.personas).toEqual({});
     expect(readFileSync(join(dest, "sift-triage", "SKILL.md"), "utf8")).toContain("# Sift");
+  });
+
+  it("falls back to a bundled workflow skill for a Tonone-backed agent", () => {
+    const bundle = join(source, "bundle");
+    const bundledSkill = join(bundle, "grill-me");
+    mkdirSync(bundledSkill, { recursive: true });
+    writeFileSync(
+      join(bundledSkill, "SKILL.md"),
+      "---\nname: grill-me\ndescription: Clarify work\n---\n# Grill Me",
+    );
+    const apexWithBundledSkill: RosterAgent[] = [{
+      ...roster[0],
+      skills: ["apex-plan", "grill-me"],
+    }];
+
+    const result = installSkills(source, apexWithBundledSkill, dest, undefined, bundle);
+
+    expect(result.installed).toEqual(["apex-plan", "grill-me"]);
+    expect(result.missing).toEqual([]);
+    expect(readFileSync(join(dest, "grill-me", "SKILL.md"), "utf8")).toContain("# Grill Me");
+  });
+
+  it("installs a shared top-level Tonone skill", () => {
+    const sharedSkill = join(source, "skills", "relay-ship");
+    mkdirSync(sharedSkill, { recursive: true });
+    writeFileSync(
+      join(sharedSkill, "SKILL.md"),
+      "---\nname: relay-ship\ndescription: Ship changes\nversion: 1\n---\n# Relay Ship",
+    );
+    const relayRoster: RosterAgent[] = [{
+      ...roster[0],
+      id: "relay",
+      tononeAgent: "relay",
+      skills: ["relay-ship"],
+    }];
+
+    const result = installSkills(source, relayRoster, dest);
+
+    expect(result.installed).toEqual(["relay-ship"]);
+    expect(result.missing).toEqual([]);
+    expect(readFileSync(join(dest, "relay-ship", "SKILL.md"), "utf8"))
+      .toContain("# Relay Ship");
+  });
+});
+
+describe("defaultSkillsInstallDir", () => {
+  it("uses the active profile workspace when provided", () => {
+    expect(defaultSkillsInstallDir("/profiles/reviewer/workspace")).toBe(
+      "/profiles/reviewer/workspace/skills/tonone",
+    );
   });
 });

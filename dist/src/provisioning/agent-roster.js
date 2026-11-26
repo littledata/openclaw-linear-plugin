@@ -26,7 +26,10 @@ export const DEFAULT_ROSTER = [
         label: "Sift",
         tononeAgent: "sift",
         source: "bundled",
-        skills: ["sift-triage"],
+        skills: ["sift-triage", "lilagent-coding-sessions"],
+        externalSkills: ["bug-report-investigation"],
+        inheritAllSkills: true,
+        allowHostRuntime: true,
         kind: "triage",
         summary: "the triage specialist — investigates bug reports, separates evidence from hypotheses, and prepares delivery-ready handoffs.",
     },
@@ -34,7 +37,7 @@ export const DEFAULT_ROSTER = [
         id: "apex",
         label: "Apex",
         tononeAgent: "apex",
-        skills: ["apex-plan", "apex-review", "apex-recon"],
+        skills: ["grill-me", "apex-plan", "apex-review", "apex-recon"],
         kind: "plan-implement",
         subagents: IMPLEMENTERS,
         summary: "the engineering lead — scopes the work, delegates to specialist subagents, and reviews the result.",
@@ -116,7 +119,8 @@ export const DEFAULT_PROVISION_IDS = DEFAULT_ROSTER.map((a) => a.id);
  *
  * `provisionAgents` (string[]) selects which default-roster ids to create; when
  * absent, the whole default roster is used. `agentOverrides[<id>]` may patch a
- * roster entry's `skills`, `subagents`, `label`, or `summary` (shallow merge).
+ * roster entry's skills, inheritance/runtime policy, subagents, label, or
+ * summary (shallow merge).
  * Unknown ids in `provisionAgents` are ignored (logged by the caller).
  * @param pluginConfig - the plugin config object
  * @returns the resolved roster entries to provision, in default order
@@ -137,6 +141,9 @@ export function resolveRoster(pluginConfig) {
             ...(typeof o.label === "string" ? { label: o.label } : {}),
             ...(typeof o.summary === "string" ? { summary: o.summary } : {}),
             ...(Array.isArray(o.skills) ? { skills: o.skills } : {}),
+            ...(Array.isArray(o.externalSkills) ? { externalSkills: o.externalSkills } : {}),
+            ...(typeof o.inheritAllSkills === "boolean" ? { inheritAllSkills: o.inheritAllSkills } : {}),
+            ...(typeof o.allowHostRuntime === "boolean" ? { allowHostRuntime: o.allowHostRuntime } : {}),
             ...(Array.isArray(o.subagents) ? { subagents: o.subagents } : {}),
         };
     });

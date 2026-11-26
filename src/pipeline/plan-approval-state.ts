@@ -32,6 +32,10 @@ export interface PlanApprovalState {
   plan?: string;
   /** The approved assignments to reuse verbatim once the user signs off. */
   assignments?: Array<{ role: string; task: string; steps?: string[] }>;
+  /** Why this contract exists. Review remediation is orchestration-approved. */
+  kind?: "initial" | "review-remediation";
+  /** Complete blocking review bundle carried into Apex's remediation turn. */
+  reviewFindings?: string;
   /** Session that originally produced this reusable plan. */
   sourceAgentSessionId?: string;
   /** How many times a plan has been presented (bounds the revise loop). */

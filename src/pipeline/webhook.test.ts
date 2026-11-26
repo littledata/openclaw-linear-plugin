@@ -1,8 +1,12 @@
 import type { AddressInfo } from "node:net";
 import { createServer } from "node:http";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearGrill, getGrill, saveGrill } from "./grill-state.js";
+import { clearPlanApproval, getPlanApproval } from "./plan-approval-state.js";
 import {
   bindActiveCodexRun,
   buildLinearCodexSessionKey,
@@ -12,10 +16,6 @@ import { createSpecialistAgentSession } from "./specialist-agent-session.js";
 
 // ── Hoisted mock values ──────────────────────────────────────────────
 const {
-  runPlannerStageMock,
-  runFullPipelineMock,
-  resumePipelineMock,
-  spawnWorkerMock,
   runStatePlanMock,
   resolveLinearTokenMock,
   mockLinearApiInstance,
@@ -33,6 +33,7 @@ const {
   resetGuidanceCacheMock,
   setActiveSessionMock,
   clearActiveSessionMock,
+  getActiveSessionMock,
   getIssueAffinityMock,
   configureAffinityTtlMock,
   resetAffinityForTestingMock,
@@ -41,6 +42,7 @@ const {
   registerDispatchMock,
   updateDispatchStatusMock,
   updateDispatchProgressMock,
+  updateDispatchBranchMock,
   completeDispatchMock,
   removeActiveDispatchMock,
   assessTierMock,
@@ -49,6 +51,15 @@ const {
   prepareWorkspaceMock,
   startOrReuseContainerMock,
   checkoutPullRequestInContainerMock,
+  checkoutPullRequestForRemediationInContainerMock,
+  readPullRequestRemediationContextInContainerMock,
+  ensureContainerAliveMock,
+  renameBranchInContainerMock,
+  getContainerRecordMock,
+  setContainerRecordMock,
+  readManifestMock,
+  updateManifestMock,
+  takeCodingSessionHandoffMock,
   resolveReposMock,
   isMultiRepoMock,
   ensureClawDirMock,
@@ -67,10 +78,6 @@ const {
   createNotifierFromConfigMock,
   runAgentMock,
 } = vi.hoisted(() => ({
-  runPlannerStageMock: vi.fn().mockResolvedValue("mock plan"),
-  runFullPipelineMock: vi.fn().mockResolvedValue(undefined),
-  resumePipelineMock: vi.fn().mockResolvedValue(undefined),
-  spawnWorkerMock: vi.fn().mockResolvedValue(undefined),
   runStatePlanMock: vi.fn().mockResolvedValue(undefined),
   resolveLinearTokenMock: vi.fn().mockReturnValue({
     accessToken: "test-token",
@@ -118,6 +125,7 @@ const {
   resetGuidanceCacheMock: vi.fn(),
   setActiveSessionMock: vi.fn(),
   clearActiveSessionMock: vi.fn(),
+  getActiveSessionMock: vi.fn().mockReturnValue(null),
   getIssueAffinityMock: vi.fn().mockReturnValue(null),
   configureAffinityTtlMock: vi.fn(),
   resetAffinityForTestingMock: vi.fn(),
@@ -126,6 +134,7 @@ const {
   registerDispatchMock: vi.fn().mockResolvedValue(undefined),
   updateDispatchStatusMock: vi.fn().mockResolvedValue(undefined),
   updateDispatchProgressMock: vi.fn().mockResolvedValue(null),
+  updateDispatchBranchMock: vi.fn().mockResolvedValue(null),
   completeDispatchMock: vi.fn().mockResolvedValue(undefined),
   removeActiveDispatchMock: vi.fn().mockResolvedValue(undefined),
   assessTierMock: vi.fn().mockResolvedValue({ tier: "medium", model: "anthropic/claude-sonnet-4-6", reasoning: "moderate complexity" }),
@@ -134,6 +143,23 @@ const {
   prepareWorkspaceMock: vi.fn().mockReturnValue({ pulled: true, submodulesInitialized: false, errors: [] }),
   startOrReuseContainerMock: vi.fn().mockReturnValue({ name: "openclaw-linear-ENG-123", reused: false }),
   checkoutPullRequestInContainerMock: vi.fn().mockResolvedValue({ status: 0, stdout: "", stderr: "" }),
+  checkoutPullRequestForRemediationInContainerMock: vi.fn().mockResolvedValue({
+    status: 0,
+    stdout: "CORE-1525/Create-TMv2-HTTP-on-Hetzner",
+    stderr: "",
+  }),
+  readPullRequestRemediationContextInContainerMock: vi.fn().mockResolvedValue({
+    status: 0,
+    stdout: "INLINE REVIEW COMMENTS\nremove the retired SQS orchestration",
+    stderr: "",
+  }),
+  ensureContainerAliveMock: vi.fn().mockResolvedValue("openclaw-linear-ENG-123"),
+  renameBranchInContainerMock: vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" }),
+  getContainerRecordMock: vi.fn().mockReturnValue(undefined),
+  setContainerRecordMock: vi.fn(),
+  readManifestMock: vi.fn().mockReturnValue(null),
+  updateManifestMock: vi.fn(),
+  takeCodingSessionHandoffMock: vi.fn().mockReturnValue(undefined),
   resolveReposMock: vi.fn().mockReturnValue({ repos: [{ name: "main", path: "/home/claw/ai-workspace" }], source: "config_default" }),
   isMultiRepoMock: vi.fn().mockReturnValue(false),
   ensureClawDirMock: vi.fn(),
@@ -155,11 +181,7 @@ const {
 
 // ── Module mocks ─────────────────────────────────────────────────────
 
-vi.mock("./pipeline.js", () => ({
-  runPlannerStage: runPlannerStageMock,
-  runFullPipeline: runFullPipelineMock,
-  resumePipeline: resumePipelineMock,
-  spawnWorker: spawnWorkerMock,
+vi.mock("./project-context.js", () => ({
   buildProjectContext: () => "",
 }));
 
@@ -196,7 +218,7 @@ vi.mock("./guidance.js", () => ({
 vi.mock("./active-session.js", () => ({
   setActiveSession: setActiveSessionMock,
   clearActiveSession: clearActiveSessionMock,
-  getActiveSession: vi.fn().mockReturnValue(null),
+  getActiveSession: getActiveSessionMock,
   getIssueAffinity: getIssueAffinityMock,
   _configureAffinityTtl: configureAffinityTtlMock,
   _resetAffinityForTesting: resetAffinityForTestingMock,
@@ -208,6 +230,7 @@ vi.mock("./dispatch-state.js", () => ({
   registerDispatch: registerDispatchMock,
   updateDispatchStatus: updateDispatchStatusMock,
   updateDispatchProgress: updateDispatchProgressMock,
+  updateDispatchBranch: updateDispatchBranchMock,
   completeDispatch: completeDispatchMock,
   removeActiveDispatch: removeActiveDispatchMock,
 }));
@@ -237,11 +260,15 @@ vi.mock("../infra/container-runner.js", () => ({
   stopContainerRun: vi.fn().mockReturnValue(false),
   containerNameForIssue: (id: string) => `openclaw-linear-${id}`,
   checkoutPullRequestInContainer: checkoutPullRequestInContainerMock,
+  checkoutPullRequestForRemediationInContainer: checkoutPullRequestForRemediationInContainerMock,
+  readPullRequestRemediationContextInContainer: readPullRequestRemediationContextInContainerMock,
+  ensureContainerAlive: ensureContainerAliveMock,
+  renameBranchInContainer: renameBranchInContainerMock,
 }));
 
 vi.mock("../infra/container-registry.js", () => ({
-  setContainerRecord: vi.fn(),
-  getContainerRecord: vi.fn().mockReturnValue(undefined),
+  setContainerRecord: setContainerRecordMock,
+  getContainerRecord: getContainerRecordMock,
   removeContainerRecord: vi.fn(),
 }));
 
@@ -274,9 +301,16 @@ vi.mock("../infra/multi-repo.js", () => ({
 
 vi.mock("./artifacts.js", () => ({
   ensureClawDir: ensureClawDirMock,
+  readManifest: readManifestMock,
+  updateManifest: updateManifestMock,
   writeManifest: writeManifestMock,
   writeDispatchMemory: writeDispatchMemoryMock,
   resolveOrchestratorWorkspace: resolveOrchestratorWorkspaceMock,
+}));
+
+vi.mock("./coding-session-handoff.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./coding-session-handoff.js")>()),
+  takeCodingSessionHandoff: takeCodingSessionHandoffMock,
 }));
 
 vi.mock("./planning-state.js", () => ({
@@ -312,12 +346,14 @@ vi.mock("../agent/agent.js", () => ({
 import {
   handleLinearWebhook,
   sanitizePromptInput,
+  formatTriageIntakeContext,
   readJsonBody,
   _resetForTesting,
   _configureDedupTtls,
   _getDedupTtlMs,
   _addActiveRunForTesting,
   _removeActiveRunForTesting,
+  _setActiveIssueContextModeForTesting,
   _markAsProcessedForTesting,
 } from "./webhook.js";
 
@@ -371,7 +407,7 @@ async function withServer(
 async function postWebhook(
   payload: unknown,
   path = "/linear/webhook",
-  pluginConfig: Record<string, unknown> = {},
+  pluginConfig: Record<string, unknown> = { triage: { enabled: true } },
 ) {
   const api = createApi(pluginConfig);
   let status = 0;
@@ -438,10 +474,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  runPlannerStageMock.mockReset().mockResolvedValue("mock plan");
-  runFullPipelineMock.mockReset().mockResolvedValue(undefined);
-  resumePipelineMock.mockReset().mockResolvedValue(undefined);
-  spawnWorkerMock.mockReset().mockResolvedValue(undefined);
   runStatePlanMock.mockReset().mockResolvedValue(undefined);
   mockLinearApiInstance.emitActivity.mockReset().mockResolvedValue(undefined);
   mockLinearApiInstance.completeSession.mockReset().mockResolvedValue(undefined);
@@ -451,6 +483,7 @@ afterEach(() => {
   mockLinearApiInstance.getRecentComments.mockReset().mockResolvedValue([]);
   mockLinearApiInstance.listAgentSessions.mockReset().mockResolvedValue([]);
   mockLinearApiInstance.getViewerId.mockReset().mockResolvedValue("viewer-1");
+  getActiveSessionMock.mockReset().mockReturnValue(null);
   mockLinearApiInstance.createSessionOnIssue.mockReset().mockResolvedValue({ sessionId: "sess-new" });
   mockLinearApiInstance.updateIssue.mockReset().mockResolvedValue(undefined);
   mockLinearApiInstance.getTeamLabels.mockReset().mockResolvedValue([]);
@@ -492,12 +525,30 @@ afterEach(() => {
   registerDispatchMock.mockReset().mockResolvedValue(undefined);
   updateDispatchStatusMock.mockReset().mockResolvedValue(undefined);
   updateDispatchProgressMock.mockReset().mockResolvedValue(null);
+  updateDispatchBranchMock.mockReset().mockResolvedValue(null);
   removeActiveDispatchMock.mockReset().mockResolvedValue(undefined);
   assessTierMock.mockReset().mockResolvedValue({ tier: "medium", model: "anthropic/claude-sonnet-4-6", reasoning: "moderate complexity" });
   createWorktreeMock.mockReset().mockReturnValue({ path: "/tmp/worktree", branch: "codex/ENG-123", resumed: false });
   prepareWorkspaceMock.mockReset().mockReturnValue({ pulled: true, submodulesInitialized: false, errors: [] });
   startOrReuseContainerMock.mockReset().mockReturnValue({ name: "openclaw-linear-ENG-123", reused: false });
   checkoutPullRequestInContainerMock.mockReset().mockResolvedValue({ status: 0, stdout: "", stderr: "" });
+  checkoutPullRequestForRemediationInContainerMock.mockReset().mockResolvedValue({
+    status: 0,
+    stdout: "CORE-1525/Create-TMv2-HTTP-on-Hetzner",
+    stderr: "",
+  });
+  readPullRequestRemediationContextInContainerMock.mockReset().mockResolvedValue({
+    status: 0,
+    stdout: "INLINE REVIEW COMMENTS\nremove the retired SQS orchestration",
+    stderr: "",
+  });
+  ensureContainerAliveMock.mockReset().mockResolvedValue("openclaw-linear-ENG-123");
+  renameBranchInContainerMock.mockReset().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+  getContainerRecordMock.mockReset().mockReturnValue(undefined);
+  setContainerRecordMock.mockReset();
+  readManifestMock.mockReset().mockReturnValue(null);
+  updateManifestMock.mockReset();
+  takeCodingSessionHandoffMock.mockReset().mockReturnValue(undefined);
   resolveReposMock.mockReset().mockReturnValue({ repos: [{ name: "main", path: "/home/claw/ai-workspace" }], source: "config_default" });
   isMultiRepoMock.mockReset().mockReturnValue(false);
   ensureClawDirMock.mockReset();
@@ -710,6 +761,37 @@ describe("sanitizePromptInput", () => {
   });
 });
 
+describe("formatTriageIntakeContext", () => {
+  it("surfaces customer and linked-source evidence without requester email", () => {
+    const context = formatTriageIntakeContext({
+      priority: 1,
+      labels: { nodes: [{ id: "bug", name: "Bug" }] },
+      asksRequester: { name: "Support Agent", email: "private@example.com" },
+      syncedWith: { service: "slack" },
+      needs: { nodes: [{
+        id: "need-1",
+        body: "Checkout events stopped",
+        content: null,
+        url: "https://linear.app/request/1",
+        customer: { id: "customer-1", name: "Acme", domains: ["acme.myshopify.com"] },
+        attachment: null,
+      }] },
+      attachments: { nodes: [{
+        id: "attachment-1",
+        title: "Intercom conversation",
+        url: "https://app.intercom.com/conversation/1",
+        sourceType: "intercom",
+        metadata: {},
+      }] },
+    });
+
+    expect(context).toContain("Checkout events stopped");
+    expect(context).toContain("Acme");
+    expect(context).toContain("app.intercom.com");
+    expect(context).not.toContain("private@example.com");
+  });
+});
+
 // ---------------------------------------------------------------------------
 // readJsonBody — timeout
 // ---------------------------------------------------------------------------
@@ -848,22 +930,232 @@ describe("dedup test helpers", () => {
 });
 
 // ---------------------------------------------------------------------------
-// AppUserNotification — ignored path
+// AppUserNotification — AgentSession reconciliation fallback
 // ---------------------------------------------------------------------------
 
 describe("AppUserNotification handling", () => {
-  it("responds 200 and ignores AppUserNotification payloads", async () => {
+  it("creates a native session when assignment did not emit AgentSessionEvent.created", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-1",
+      identifier: "ENG-123",
+      delegate: { id: "app-user-1", name: "LilCoder" },
+    });
     const result = await postWebhook({
       type: "AppUserNotification",
-      action: "create",
-      notification: { type: "issueAssigned" },
+      action: "issueAssignedToYou",
+      createdAt: new Date().toISOString(),
+      notification: {
+        type: "issueAssignedToYou",
+        issue: {
+          id: "issue-1",
+          identifier: "ENG-123",
+          title: "Fix webhook routing",
+        },
+      },
       appUserId: "app-user-1",
+    }, "/linear/webhook", {
+      delegationSessionGraceMs: 0,
     });
 
     expect(result.status).toBe(200);
     expect(result.body).toBe("ok");
-    const infoCalls = (result.api.logger.info as any).mock.calls.map((c: any[]) => c[0]);
-    expect(infoCalls.some((msg: string) => msg.includes("AppUserNotification ignored"))).toBe(true);
+    await vi.waitFor(() => {
+      expect(mockLinearApiInstance.createSessionOnIssue).toHaveBeenCalledWith("issue-1");
+    });
+    expect((result.api.logger.info as any).mock.calls.some((call: any[]) =>
+      String(call[0]).includes("awaiting AgentSessionEvent.created"),
+    )).toBe(true);
+  });
+
+  it("does not create a fallback session when AgentSessionEvent.created arrives", async () => {
+    validateProfilesMock.mockReturnValueOnce("test stop after reconciliation");
+    const notification = await postWebhook({
+      type: "AppUserNotification",
+      action: "issueAssignedToYou",
+      createdAt: new Date().toISOString(),
+      notification: {
+        type: "issueAssignedToYou",
+        issue: { id: "issue-race", identifier: "ENG-RACE" },
+      },
+      appUserId: "app-user-1",
+    }, "/linear/webhook", {
+      delegationSessionGraceMs: 25,
+    });
+
+    await postWebhook({
+      type: "AgentSessionEvent",
+      action: "created",
+      appUserId: "app-user-1",
+      agentSession: {
+        id: "session-race",
+        issue: { id: "issue-race", identifier: "ENG-RACE" },
+      },
+      previousComments: [],
+    }, "/linear/webhook", {
+      delegationSessionGraceMs: 25,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(notification.status).toBe(200);
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+  });
+
+  it("does not create a session from a stale assignment notification", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-stale",
+      identifier: "ENG-STALE",
+      delegate: { id: "different-app", name: "LilReviewer" },
+    });
+
+    const result = await postWebhook({
+      type: "AppUserNotification",
+      action: "issueAssignedToYou",
+      createdAt: new Date().toISOString(),
+      notification: {
+        type: "issueAssignedToYou",
+        issue: { id: "issue-stale", identifier: "ENG-STALE" },
+      },
+      appUserId: "app-user-1",
+    }, "/linear/webhook", {
+      delegationSessionGraceMs: 0,
+    });
+
+    expect(result.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(mockLinearApiInstance.getIssueDetails).toHaveBeenCalledWith("issue-stale");
+    });
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+    expect((result.api.logger.info as any).mock.calls.some((call: any[]) =>
+      String(call[0]).includes("assignment notification is stale"),
+    )).toBe(true);
+  });
+});
+
+describe("asynchronous triage intake webhooks", () => {
+  it("refreshes and steers the active Sift session when a customer need arrives", async () => {
+    _addActiveRunForTesting("issue-late-context");
+    _setActiveIssueContextModeForTesting("issue-late-context", "triage");
+    getActiveSessionMock.mockReturnValue({
+      agentSessionId: "session-late-context",
+      issueIdentifier: "CORE-LATE",
+      issueId: "issue-late-context",
+      agentId: "sift",
+      startedAt: Date.now(),
+    });
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-late-context",
+      identifier: "CORE-LATE",
+      priority: 2,
+      labels: { nodes: [{ id: "bug", name: "Bug" }] },
+      needs: { nodes: [{
+        id: "need-late",
+        body: "New customer evidence",
+        content: null,
+        url: "https://linear.app/request/late",
+        customer: { id: "customer-late", name: "Late Store", domains: [] },
+        attachment: null,
+      }] },
+      attachments: { nodes: [] },
+      syncedWith: null,
+      asksRequester: null,
+      asksExternalUserRequester: null,
+    });
+
+    const { api, status } = await postWebhook({
+      type: "CustomerNeed",
+      action: "create",
+      data: { id: "need-late", issueId: "issue-late-context" },
+    }, "/linear/webhook", {
+      triage: { enabled: true, agentId: "sift", contextSettleMs: 0 },
+    });
+
+    expect(status).toBe(200);
+    await vi.waitFor(() => expect(mockLinearApiInstance.getIssueDetails)
+      .toHaveBeenCalledWith("issue-late-context"));
+    await vi.waitFor(() => expect((api.logger.info as any).mock.calls.some((call: any[]) =>
+      String(call[0]).includes("Steered active triage AgentSession with ticket updates"),
+    )).toBe(true));
+  });
+
+  it("does not steer an active Sift session with its own ordinary issue edits", async () => {
+    _addActiveRunForTesting("issue-sift-self-edit");
+    _setActiveIssueContextModeForTesting("issue-sift-self-edit", "triage");
+    getActiveSessionMock.mockReturnValue({
+      agentSessionId: "session-sift-self-edit",
+      issueIdentifier: "CORE-SIFT-EDIT",
+      issueId: "issue-sift-self-edit",
+      agentId: "sift",
+      startedAt: Date.now(),
+    });
+
+    const { api, status } = await postWebhook({
+      type: "Issue",
+      action: "update",
+      data: {
+        id: "issue-sift-self-edit",
+        identifier: "CORE-SIFT-EDIT",
+        state: { name: "Triage" },
+      },
+      updatedFrom: { description: "Description before Sift appended its findings" },
+    }, "/linear/webhook", {
+      triage: { enabled: true, agentId: "sift", contextSettleMs: 0 },
+    });
+
+    expect(status).toBe(200);
+    expect(mockLinearApiInstance.getIssueDetails).not.toHaveBeenCalled();
+    expect((api.logger.info as any).mock.calls.some((call: any[]) =>
+      String(call[0]).includes("Steered active triage AgentSession"),
+    )).toBe(false);
+  });
+
+  it("refreshes and steers an active conversational session after an issue update", async () => {
+    _addActiveRunForTesting("issue-live-conversation");
+    _setActiveIssueContextModeForTesting(
+      "issue-live-conversation",
+      "conversation",
+    );
+    getActiveSessionMock.mockReturnValue({
+      agentSessionId: "session-live-conversation",
+      issueIdentifier: "CORE-CONVERSATION",
+      issueId: "issue-live-conversation",
+      agentId: "main",
+      startedAt: Date.now(),
+    });
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-live-conversation",
+      identifier: "CORE-CONVERSATION",
+      title: "Investigate a customer report",
+      description: "The customer added a concrete reproduction case.",
+      priority: 1,
+      state: { id: "state-progress", name: "In Progress", type: "started" },
+      assignee: { id: "user-1", name: "George" },
+      delegate: { id: "app-main", name: "LilAgent" },
+      labels: { nodes: [{ id: "bug", name: "Bug" }] },
+      attachments: { nodes: [] },
+      needs: { nodes: [] },
+      syncedWith: null,
+      asksRequester: null,
+      asksExternalUserRequester: null,
+    });
+
+    const { api, status } = await postWebhook({
+      type: "Issue",
+      action: "update",
+      data: {
+        id: "issue-live-conversation",
+        identifier: "CORE-CONVERSATION",
+      },
+      updatedFrom: { description: "Old description" },
+    }, "/linear/webhook", {
+      conversational: { enabled: true, agentId: "main" },
+    });
+
+    expect(status).toBe(200);
+    await vi.waitFor(() => expect(mockLinearApiInstance.getIssueDetails)
+      .toHaveBeenCalledWith("issue-live-conversation"));
+    await vi.waitFor(() => expect((api.logger.info as any).mock.calls.some((call: any[]) =>
+      String(call[0]).includes("Steered active conversation AgentSession with ticket updates"),
+    )).toBe(true));
   });
 });
 
@@ -872,6 +1164,295 @@ describe("AppUserNotification handling", () => {
 // ---------------------------------------------------------------------------
 
 describe("AgentSessionEvent.created full flow", () => {
+  it("transfers a stale coder AgentSession to the reviewer before dispatch", async () => {
+    const issue = {
+      id: "issue-review-owner-guard",
+      identifier: "CORE-REVIEW-OWNER",
+      title: "Review this pull request",
+    };
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      ...issue,
+      description: "Implementation is ready for review.",
+      state: { name: "In Code Review", type: "started" },
+      delegate: { id: "lil-coder-id", name: "LilCoder" },
+      team: { id: "team-core", key: "CORE" },
+    });
+
+    await postDelegationSession(issue, {
+      coding: { enabled: true },
+      conversational: { enabled: false },
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "delivery",
+        owners: {
+          triage: "lil-agent-id",
+          delivery: "lil-coder-id",
+          review: "lil-reviewer-id",
+        },
+        stateOwners: {
+          Triage: "triage",
+          "In Progress": "delivery",
+          "In Code Review": "review",
+        },
+      },
+    }, "session-stale-coder-review", "lil-coder-id");
+
+    expect(mockLinearApiInstance.updateIssue).toHaveBeenCalledWith(issue.id, {
+      delegateId: "lil-reviewer-id",
+    });
+    expect(mockLinearApiInstance.completeSession).toHaveBeenCalledWith(
+      "session-stale-coder-review",
+      expect.stringContaining("review agent"),
+    );
+    expect(assessTierMock).not.toHaveBeenCalled();
+    expect(runStatePlanMock).not.toHaveBeenCalled();
+  });
+
+  it("redirects a LilAgent development question into a native LilCoder conversation", async () => {
+    const handoffPath = join(mkdtempSync(join(tmpdir(), "profile-routing-")), "handoffs.json");
+    const owners = { triage: "lilagent-id", delivery: "lilcoder-id" };
+    const redirectOwners = { company: "triage", development: "delivery" };
+    const issueBase = {
+      id: "issue-profile-routing",
+      identifier: "CORE-ROUTE",
+      title: "Explain a repository behavior",
+      description: "A question about a TypeScript module.",
+      state: { name: "In Progress", type: "started" },
+      team: { id: "team-core", key: "CORE" },
+    };
+
+    runAgentMock.mockResolvedValue({ success: true, output: "LilCoder explanation" });
+    mockLinearApiInstance.listAgentSessions.mockResolvedValueOnce([{
+      id: "session-development-target",
+      createdAt: new Date().toISOString(),
+      status: "pending",
+      summary: null,
+      plan: null,
+      url: "https://linear.app/acme/issue/CORE-ROUTE/title#agent-session-target",
+      pullRequests: [],
+      activities: [],
+    }]);
+    mockLinearApiInstance.getIssueDetails.mockResolvedValueOnce({
+      ...issueBase,
+      delegate: { id: "lilagent-id", name: "LilAgent" },
+    });
+
+    await postWebhook({
+      type: "AgentSessionEvent",
+      action: "created",
+      appUserId: "lilagent-id",
+      agentSession: {
+        id: "session-company-source",
+        issue: { id: issueBase.id, identifier: issueBase.identifier },
+        comment: { id: "comment-company-source", body: "@LilAgent explain this TypeScript module" },
+      },
+      previousComments: [
+        { body: "@LilAgent explain this TypeScript module", user: { name: "Human" } },
+      ],
+    }, "/linear/webhook", {
+      coding: { enabled: false },
+      conversational: {
+        enabled: true,
+        role: "company",
+        agentId: "main",
+        redirectOwners,
+        handoffPath,
+      },
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "triage",
+        owners,
+        stateOwners: { "In Progress": "delivery" },
+      },
+    });
+
+    expect(mockLinearApiInstance.updateIssue).toHaveBeenCalledWith(issueBase.id, {
+      delegateId: "lilcoder-id",
+    });
+    expect(mockLinearApiInstance.emitActivity).toHaveBeenCalledWith(
+      "session-company-source",
+      expect.objectContaining({
+        type: "response",
+        body: expect.stringContaining(
+          "https://linear.app/acme/issue/CORE-ROUTE/title#agent-session-target",
+        ),
+      }),
+    );
+
+    runAgentMock.mockReset().mockResolvedValue({ success: true, output: "LilCoder explanation" });
+    mockLinearApiInstance.getIssueDetails.mockResolvedValueOnce({
+      ...issueBase,
+      delegate: { id: "lilcoder-id", name: "LilCoder" },
+      comments: { nodes: [] },
+    });
+    await postDelegationSession(
+      { id: issueBase.id, identifier: issueBase.identifier, title: issueBase.title },
+      {
+        coding: { enabled: true },
+        conversational: {
+          enabled: true,
+          role: "development",
+          agentId: "main",
+          redirectOwners,
+          handoffPath,
+        },
+        delegateRouting: {
+          enabled: true,
+          selfOwner: "delivery",
+          owners,
+          stateOwners: { "In Progress": "delivery" },
+        },
+      },
+      "session-development-target",
+      "lilcoder-id",
+    );
+
+    await vi.waitFor(() => expect(mockLinearApiInstance.emitActivity).toHaveBeenCalledWith(
+      "session-development-target",
+      { type: "response", body: "LilCoder explanation" },
+    ));
+    expect(assessTierMock).not.toHaveBeenCalled();
+    const conversationalCall = runAgentMock.mock.calls.at(-1)?.[0];
+    expect(conversationalCall).toEqual(expect.objectContaining({
+      readOnly: true,
+      extraSystemPrompt: expect.stringContaining("LilCoder"),
+    }));
+  });
+
+  it("delegates a LilCoder implementation mention into a new linked coding session", async () => {
+    const handoffPath = join(mkdtempSync(join(tmpdir(), "same-profile-routing-")), "handoffs.json");
+    const issue = {
+      id: "issue-same-profile-implementation",
+      identifier: "EXP-1967",
+      title: "Refresh order count daily",
+      description: "The scheduler only refreshes shops after thirty days.",
+      state: { name: "Backlog", type: "backlog" },
+      delegate: { id: "lilcoder-id", name: "LilCoder" },
+      team: { id: "team-exp", key: "EXP" },
+    };
+    const config = {
+      coding: { enabled: true },
+      conversational: {
+        enabled: true,
+        role: "development",
+        agentId: "main",
+        redirectOwners: { company: "triage", development: "delivery" },
+        handoffPath,
+      },
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "delivery",
+        owners: {
+          triage: "lilagent-id",
+          delivery: "lilcoder-id",
+        },
+        stateOwners: { Backlog: "delivery" },
+      },
+      repos: {
+        "ld-shopify": "/tmp/ld-shopify",
+      },
+      teamMappings: {
+        EXP: { repos: ["ld-shopify"] },
+      },
+    };
+    runAgentMock.mockResolvedValue({ success: true, output: "not classifier JSON" });
+    mockLinearApiInstance.createSessionOnIssue.mockResolvedValueOnce({
+      sessionId: "session-exp-1967-coding",
+      url: "https://linear.app/littledata/issue/EXP-1967/title#agent-session-coding",
+    });
+    mockLinearApiInstance.getIssueDetails.mockResolvedValueOnce(issue);
+
+    await postWebhook({
+      type: "AgentSessionEvent",
+      action: "created",
+      appUserId: "lilcoder-id",
+      agentSession: {
+        id: "session-exp-1967-conversation",
+        issue: { id: issue.id, identifier: issue.identifier },
+        comment: {
+          id: "comment-exp-1967",
+          body: "@LilCoder it should refresh daily",
+        },
+      },
+      previousComments: [{
+        body: "@LilCoder it should refresh daily",
+        user: { name: "Human" },
+      }],
+    }, "/linear/webhook", config);
+
+    expect(mockLinearApiInstance.createSessionOnIssue).toHaveBeenCalledWith(issue.id);
+    expect(mockLinearApiInstance.updateIssue).not.toHaveBeenCalledWith(
+      issue.id,
+      { delegateId: null },
+    );
+    expect(mockLinearApiInstance.emitActivity).toHaveBeenCalledWith(
+      "session-exp-1967-conversation",
+      {
+        type: "response",
+        body: expect.stringContaining(
+          "https://linear.app/littledata/issue/EXP-1967/title#agent-session-coding",
+        ),
+      },
+    );
+    expect(assessTierMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps a read-only LilCoder question in the conversational session", async () => {
+    const issue = {
+      id: "issue-development-question",
+      identifier: "CORE-QUESTION",
+      title: "Explain test behavior",
+      description: "A developer wants an explanation only.",
+      state: { name: "Backlog", type: "backlog" },
+      delegate: null,
+      team: { id: "team-core", key: "CORE" },
+    };
+    runAgentMock.mockResolvedValueOnce({
+      success: true,
+      output: "The test fails because the fixture is stale.",
+    });
+    mockLinearApiInstance.getIssueDetails.mockResolvedValueOnce(issue);
+
+    await postWebhook({
+      type: "AgentSessionEvent",
+      action: "created",
+      appUserId: "lilcoder-id",
+      agentSession: {
+        id: "session-development-question",
+        issue: { id: issue.id, identifier: issue.identifier },
+        comment: {
+          id: "comment-development-question",
+          body: "@LilCoder why does this TypeScript test fail?",
+        },
+      },
+      previousComments: [{
+        body: "@LilCoder why does this TypeScript test fail?",
+        user: { name: "Human" },
+      }],
+    }, "/linear/webhook", {
+      coding: { enabled: true },
+      conversational: {
+        enabled: true,
+        role: "development",
+        agentId: "main",
+      },
+    });
+
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+    expect(assessTierMock).not.toHaveBeenCalled();
+    expect(runAgentMock).toHaveBeenCalledWith(expect.objectContaining({
+      readOnly: true,
+      sessionId: "linear-session-session-development-question",
+    }));
+    await vi.waitFor(() => expect(mockLinearApiInstance.emitActivity).toHaveBeenCalledWith(
+      "session-development-question",
+      {
+        type: "response",
+        body: "The test fails because the fixture is stale.",
+      },
+    ));
+  });
+
   it("claims a proactive specialist session without recursively starting Apex", async () => {
     mockLinearApiInstance.createSessionOnIssue.mockResolvedValueOnce({ sessionId: "sess-child-created" });
     await createSpecialistAgentSession(mockLinearApiInstance as any, {
@@ -932,6 +1513,10 @@ describe("AgentSessionEvent.created full flow", () => {
     expect(runAgentMock).not.toHaveBeenCalled();
     expect(classifyIntentMock).not.toHaveBeenCalled();
     expect(mockLinearApiInstance.emitActivity).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.completeSession).toHaveBeenCalledWith(
+      "sess-coding-mention",
+      expect.stringContaining("no longer owns the issue delegation"),
+    );
     const infos = (api.logger.info as any).mock.calls.map((c: any[]) => String(c[0]));
     expect(
       infos.some((line: string) =>
@@ -970,28 +1555,63 @@ describe("AgentSessionEvent.created full flow", () => {
     expect(infos.some((l: string) => l.includes("via bare name"))).toBe(false);
   });
 
-  it("conversational-only profile IGNORES a non-mention session (delegation/triage automation, no user comment)", async () => {
+  it("allows host runtime only when a trusted conversational profile opts in", async () => {
+    runAgentMock.mockReset().mockResolvedValue({ success: true, output: "Customer found" });
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-conv-runtime", identifier: "CORE-RUNTIME", title: "Customer lookup", description: "d",
+      state: { name: "Triage", type: "triage" }, team: { id: "team-1", key: "CORE" },
+    });
+
+    await postWebhook({
+      type: "AgentSessionEvent",
+      action: "created",
+      agentSession: {
+        id: "sess-conv-runtime",
+        issue: { id: "issue-conv-runtime", identifier: "CORE-RUNTIME" },
+        comment: { id: "c-runtime", body: "@lilagent look up this shop" },
+      },
+      previousComments: [{ body: "@lilagent look up this shop", user: { name: "Human" } }],
+    }, "/linear/webhook", {
+      coding: { enabled: false },
+      conversational: { enabled: true, agentId: "main", allowHostRuntime: true },
+    });
+
+    await vi.waitFor(() => expect(runAgentMock).toHaveBeenCalled());
+    expect(runAgentMock.mock.calls[0][0]).toEqual(expect.objectContaining({
+      agentId: "main",
+      toolsDeny: ["write", "edit", "apply_patch"],
+    }));
+  });
+
+  it("does not run delegated Sift outside the configured Triage state", async () => {
     runAgentMock.mockReset().mockResolvedValue({ success: true, output: "hi" });
     mockLinearApiInstance.getIssueDetails.mockResolvedValue({
-      id: "issue-stray-1", identifier: "ENG-STRAY", title: "New triage issue",
-      description: "Some work landed in triage", state: { name: "Triage", type: "triage" },
+      id: "issue-stray-1", identifier: "ENG-STRAY", title: "Todo issue",
+      description: "Work is not ready for triage", state: { name: "To do", type: "unstarted" },
+      delegate: { id: "viewer-1", name: "LilAgent" },
       team: { id: "team-1", key: "ENG" },
     });
     const { api } = await postWebhook({
       type: "AgentSessionEvent",
       action: "created",
-      // No user comment — Linear created this from a triage automation / delegation.
+      appUserId: "viewer-1",
+      // No user comment — Linear created this from a delegation outside Triage.
       agentSession: { id: "sess-stray-1", issue: { id: "issue-stray-1", identifier: "ENG-STRAY" } },
-      promptContext: "New triage issue\nSome work landed in triage",
+      promptContext: "Todo issue\nWork is not ready for triage",
       previousComments: [],
     }, "/linear/webhook", {
       coding: { enabled: false },
       conversational: { enabled: true, agentId: "mal" },
+      triage: { enabled: true, agentId: "sift", stateNames: ["Triage"], contextSettleMs: 0 },
     });
 
-    // The stray session must NOT run an agent, must NOT post a response/comment.
+    // Delegation alone is insufficient: Sift is Triage-state-only.
     expect(runAgentMock).not.toHaveBeenCalled();
     expect(mockLinearApiInstance.createComment).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.completeSession).toHaveBeenCalledWith(
+      "sess-stray-1",
+      expect.stringContaining("automatic triage runs only"),
+    );
     const infos = (api.logger.info as any).mock.calls.map((c: any[]) => String(c[0]));
     expect(infos.some((l: string) => l.includes("non-mention trigger"))).toBe(true);
   });
@@ -1004,7 +1624,27 @@ describe("AgentSessionEvent.created full flow", () => {
       title: "Customer events are missing",
       description: "Investigate why the events disappeared.",
       state: { name: "Triage", type: "triage" },
+      priority: 2,
       delegate: { id: "viewer-1", name: "LilAgent" },
+      labels: { nodes: [{ id: "label-bug", name: "Bug" }] },
+      asksRequester: { name: "Support", email: "support@example.com" },
+      asksExternalUserRequester: null,
+      needs: { nodes: [{
+        id: "need-1",
+        body: "Merchant reports missing events",
+        content: null,
+        url: "https://linear.app/customer-request/1",
+        customer: { id: "customer-1", name: "Acme", domains: ["acme.myshopify.com"] },
+        attachment: null,
+      }] },
+      attachments: { nodes: [{
+        id: "att-intercom",
+        title: "Intercom conversation",
+        url: "https://app.intercom.com/a/inbox/conversation/123",
+        sourceType: "intercom",
+        metadata: {},
+      }] },
+      syncedWith: { service: "slack" },
       team: { id: "team-1", key: "CORE" },
     });
 
@@ -1020,16 +1660,40 @@ describe("AgentSessionEvent.created full flow", () => {
     }, "/linear/webhook", {
       coding: { enabled: false },
       conversational: { enabled: true, agentId: "sift" },
-      triage: { enabled: true, agentId: "sift" },
+      triage: {
+        enabled: true,
+        agentId: "sift",
+        contextSettleMs: 0,
+        mirrorToSyncedSlackThread: true,
+      },
     });
 
     await vi.waitFor(() => expect(runAgentMock).toHaveBeenCalled());
     const call = runAgentMock.mock.calls[0][0];
     expect(call.agentId).toBe("sift");
     expect(call.message).toContain("Use $sift-triage");
+    expect(call.message).toContain("invoke $bug-report-investigation");
+    expect(call.message).toContain("evidence-only mode");
     expect(call.message).toContain("Investigate, do not implement");
+    expect(call.message).toContain("may update only this issue's labels and relations");
+    expect(call.message).toContain("Preserve the complete existing description verbatim");
+    expect(call.message).not.toContain("handoff for Vasile");
+    expect(call.message).toContain("Never remove existing body content");
+    expect(call.message).toContain("Customer Support");
+    expect(call.message).toContain("Merchant reports missing events");
+    expect(call.message).toContain("app.intercom.com");
+    expect(call.message).toContain("Acme");
     expect(classifyIntentMock).not.toHaveBeenCalled();
-    expect(runFullPipelineMock).not.toHaveBeenCalled();
+    expect(runStatePlanMock).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(mockLinearApiInstance.createComment).toHaveBeenCalledWith(
+      "issue-triage-1",
+      "Triage complete",
+      { createOnSyncedSlackThread: true },
+    ));
+    await vi.waitFor(() => expect(mockLinearApiInstance.updateIssue).toHaveBeenCalledWith(
+      "issue-triage-1",
+      { delegateId: null },
+    ));
   });
 
   it("keeps a comment-backed mention conversational even when the issue is delegated", async () => {
@@ -1347,6 +2011,169 @@ describe("AgentSessionEvent.prompted full flow", () => {
     );
   });
 
+  it("lets a new coding AgentSession adopt a paused Apex dispatch", async () => {
+    const pausedDispatch = {
+      issueId: "issue-adopt",
+      issueIdentifier: "ENG-ADOPT",
+      issueTitle: "Adopt me",
+      worktreePath: "/tmp/ENG-ADOPT",
+      branch: "ENG-ADOPT/work",
+      tier: "medium",
+      model: "test-model",
+      status: "paused",
+      dispatchedAt: new Date().toISOString(),
+      agentSessionId: "old-session",
+      attempt: 0,
+      containerName: "openclaw-linear-ENG-ADOPT",
+      containerRepos: ["api"],
+      phaseIndex: 0,
+    };
+    getActiveDispatchMock.mockReturnValue(pausedDispatch);
+    updateDispatchProgressMock.mockResolvedValue({
+      ...pausedDispatch,
+      status: "working",
+      agentSessionId: "new-session",
+    });
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-adopt",
+      identifier: "ENG-ADOPT",
+      title: "Adopt me",
+      state: { name: "In Progress", type: "started" },
+      team: { id: "team-adopt" },
+    });
+
+    await postWebhook({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      agentSession: {
+        id: "new-session",
+        issue: { id: "issue-adopt", identifier: "ENG-ADOPT" },
+      },
+      agentActivity: { content: { body: "Continue the paused implementation." } },
+      webhookId: "wh-adopt-1",
+    });
+
+    await vi.waitFor(() => expect(runStatePlanMock).toHaveBeenCalledOnce());
+    expect(runStatePlanMock).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.objectContaining({ agentSessionId: "new-session" }),
+      expect.any(Object),
+      expect.objectContaining({
+        resume: true,
+        resumeGuidance: "Continue the paused implementation.",
+      }),
+    );
+    expect(getIssueAffinityMock).not.toHaveBeenCalled();
+    expect(runAgentMock).not.toHaveBeenCalled();
+  });
+
+  it("handles a branch rename after STOP as deterministic paused-workspace maintenance", async () => {
+    const pausedDispatch = {
+      issueId: "issue-paused-rename",
+      issueIdentifier: "EXP-1826",
+      issueTitle: "Order count",
+      worktreePath: "/tmp/EXP-1826",
+      branch: "EXP-1826/Clean-Up-The-Mess-With-The",
+      tier: "medium",
+      model: "test-model",
+      status: "paused",
+      dispatchedAt: new Date().toISOString(),
+      agentSessionId: "stopped-session",
+      attempt: 0,
+      containerName: "openclaw-linear-EXP-1826",
+      containerRepos: ["ld-shopify"],
+      phaseIndex: 0,
+    };
+    getActiveDispatchMock.mockReturnValue(pausedDispatch);
+    getContainerRecordMock.mockReturnValue({
+      issueIdentifier: "EXP-1826",
+      containerName: "openclaw-linear-EXP-1826",
+      repos: ["ld-shopify"],
+      branch: "EXP-1826/Clean-Up-The-Mess-With-The",
+      createdAtMs: 1,
+      lastUsedMs: 2,
+    });
+    ensureContainerAliveMock.mockResolvedValue("openclaw-linear-EXP-1826");
+    updateDispatchBranchMock.mockResolvedValue({
+      ...pausedDispatch,
+      branch: "EXP-1826/Order-Count-Refactor",
+      agentSessionId: "rename-session",
+    });
+
+    await postWebhook({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      agentSession: {
+        id: "rename-session",
+        issue: { id: "issue-paused-rename", identifier: "EXP-1826" },
+      },
+      agentActivity: {
+        content: { body: "I want the branch renamed to Order-Count-Refactor" },
+      },
+      webhookId: "wh-paused-rename",
+    });
+
+    await vi.waitFor(() => expect(renameBranchInContainerMock).toHaveBeenCalledOnce());
+    expect(renameBranchInContainerMock).toHaveBeenCalledWith(
+      "openclaw-linear-EXP-1826",
+      "ld-shopify",
+      "EXP-1826/Order-Count-Refactor",
+      expect.any(Object),
+    );
+    expect(updateDispatchBranchMock).toHaveBeenCalledWith(
+      "EXP-1826",
+      "EXP-1826/Order-Count-Refactor",
+      "rename-session",
+      undefined,
+    );
+    expect(updateManifestMock).toHaveBeenCalledWith(
+      expect.stringContaining("EXP-1826"),
+      { branch: "EXP-1826/Order-Count-Refactor" },
+    );
+    expect(runStatePlanMock).not.toHaveBeenCalled();
+    expect(getIssueAffinityMock).not.toHaveBeenCalled();
+  });
+
+  it("routes settled coding-session maintenance to the retained container instead of main affinity", async () => {
+    getActiveDispatchMock.mockReturnValue(null);
+    getIssueAffinityMock.mockReturnValue("main");
+    getContainerRecordMock.mockReturnValue({
+      issueIdentifier: "EXP-1826",
+      containerName: "openclaw-linear-EXP-1826",
+      repos: ["ld-shopify"],
+      branch: "EXP-1826/Clean-Up-The-Mess-With-The",
+      createdAtMs: 1,
+      lastUsedMs: 2,
+    });
+    ensureContainerAliveMock.mockResolvedValue("openclaw-linear-EXP-1826");
+
+    await postWebhook({
+      type: "AgentSessionEvent",
+      action: "prompted",
+      agentSession: {
+        id: "settled-rename-session",
+        issue: { id: "issue-settled-rename", identifier: "EXP-1826" },
+      },
+      agentActivity: {
+        content: { body: "Rename the branch to Order-Count-Refactor" },
+      },
+      webhookId: "wh-settled-rename",
+    }, "/linear/webhook", {
+      coding: { enabled: true },
+      conversational: { enabled: false },
+    });
+
+    await vi.waitFor(() => expect(renameBranchInContainerMock).toHaveBeenCalledOnce());
+    expect(renameBranchInContainerMock).toHaveBeenCalledWith(
+      "openclaw-linear-EXP-1826",
+      "ld-shopify",
+      "EXP-1826/Order-Count-Refactor",
+      expect.any(Object),
+    );
+    expect(getIssueAffinityMock).not.toHaveBeenCalled();
+    expect(runAgentMock).not.toHaveBeenCalled();
+  });
+
   it("discards a queued continuation when a newer STOP arrives", async () => {
     const pausedDispatch = {
       issueId: "issue-stop-race",
@@ -1655,6 +2482,36 @@ describe("AgentSessionEvent.prompted full flow", () => {
 // ---------------------------------------------------------------------------
 
 describe("Comment.create intent routing", () => {
+  it("ignores every workspace comment on a coding-only profile", async () => {
+    const result = await postWebhook({
+      type: "Comment",
+      action: "create",
+      data: {
+        id: "comment-coding-only",
+        body: "@lilagent what do you know about this customer?",
+        user: { id: "human-coding-only", name: "Human" },
+        issue: { id: "issue-coding-only", identifier: "CORE-CODING-ONLY" },
+      },
+    }, "/linear/webhook", {
+      coding: { enabled: true },
+      conversational: { enabled: false },
+    });
+
+    expect(result.status).toBe(200);
+    expect(classifyIntentMock).not.toHaveBeenCalled();
+    expect(runAgentMock).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.getViewerId).not.toHaveBeenCalled();
+    const infoCalls = (result.api.logger.info as any).mock.calls.map(
+      (call: any[]) => String(call[0]),
+    );
+    expect(
+      infoCalls.some((message: string) =>
+        message.includes("conversational capability disabled"),
+      ),
+    ).toBe(true);
+  });
+
   it("responds 200 and logs missing issue data", async () => {
     const result = await postWebhook({
       type: "Comment",
@@ -2345,6 +3202,135 @@ describe("Issue.update dispatch flow", () => {
     ).toBe(true);
   });
 
+  it("starts the next workflow session after a retained delegate changes state", async () => {
+    mockLinearApiInstance.getViewerId.mockResolvedValue("viewer-1");
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-retained-review",
+      identifier: "CORE-RETAINED",
+      state: { id: "code-review", name: "Code Review", type: "started" },
+      delegate: { id: "viewer-1", name: "Vasile" },
+    });
+    mockLinearApiInstance.listAgentSessions.mockResolvedValue([]);
+    mockLinearApiInstance.createSessionOnIssue.mockResolvedValue({
+      sessionId: "session-retained-review",
+    });
+
+    const result = await postWebhook({
+      type: "Issue",
+      action: "update",
+      data: {
+        id: "issue-retained-review",
+        identifier: "CORE-RETAINED",
+        stateId: "code-review",
+        delegateId: "viewer-1",
+      },
+      updatedFrom: { stateId: "in-progress" },
+    }, "/linear/webhook", {
+      delegationSessionGraceMs: 10,
+      unassignSelfOnFinish: false,
+    });
+
+    expect(result.status).toBe(200);
+    await vi.waitFor(() => {
+      expect(mockLinearApiInstance.createSessionOnIssue).toHaveBeenCalledWith(
+        "issue-retained-review",
+      );
+    });
+  });
+
+  it("turns a human Code Review return into PR remediation without grilling or plan approval", async () => {
+    const issueId = "issue-human-review-remediation";
+    const pullRequestUrl = "https://github.com/littledata/transaction-monitor-2/pull/1525";
+    const pluginConfig = {
+      delegationSessionGraceMs: 1_000,
+      unassignSelfOnFinish: false,
+      grillMode: "on",
+      planApprovalGate: true,
+      repos: {
+        "transaction-monitor-2": {
+          path: "/root/repos/transaction-monitor-2",
+          github: "littledata/transaction-monitor-2",
+        },
+      },
+    };
+    mockLinearApiInstance.getViewerId.mockResolvedValue("viewer-1");
+    mockLinearApiInstance.getTeamStates.mockResolvedValue([
+      { id: "state-progress", name: "In Progress", type: "started" },
+      { id: "state-review", name: "Code Review", type: "started" },
+    ]);
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: issueId,
+      identifier: "CORE-1525",
+      title: "Create TMv2 - HTTP on Hetzner",
+      description: "Run the HTTP service on Hetzner.",
+      state: { id: "state-progress", name: "In Progress", type: "started" },
+      delegate: { id: "viewer-1", name: "LilCoder" },
+      team: { id: "team-core", key: "CORE" },
+      labels: { nodes: [] },
+      comments: { nodes: [] },
+      attachments: {
+        nodes: [{ url: pullRequestUrl, title: "CORE-1525", sourceType: "github" }],
+      },
+      project: null,
+    });
+    mockLinearApiInstance.listAgentSessions.mockResolvedValue([]);
+    mockLinearApiInstance.getRecentComments.mockResolvedValue([]);
+
+    try {
+      const transition = await postWebhook({
+        type: "Issue",
+        action: "update",
+        data: {
+          id: issueId,
+          identifier: "CORE-1525",
+          stateId: "state-progress",
+          delegateId: "viewer-1",
+        },
+        updatedFrom: { stateId: "state-review" },
+      }, "/linear/webhook", pluginConfig);
+      expect(transition.status).toBe(200);
+      expect(getPlanApproval(issueId)).toMatchObject({
+        kind: "review-remediation",
+        status: "approved",
+        reviewFindings: expect.stringContaining("Code Review → In Progress"),
+      });
+
+      const session = await postDelegationSession(
+        { id: issueId, identifier: "CORE-1525", title: "Create TMv2 - HTTP on Hetzner" },
+        pluginConfig,
+        "session-human-review-remediation",
+      );
+      expect(session.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 500));
+
+      expect(checkoutPullRequestForRemediationInContainerMock).toHaveBeenCalledWith(
+        "openclaw-linear-ENG-123",
+        "transaction-monitor-2",
+        pullRequestUrl,
+        1525,
+        pluginConfig,
+      );
+      expect(readPullRequestRemediationContextInContainerMock).toHaveBeenCalledOnce();
+      expect(checkoutPullRequestInContainerMock).not.toHaveBeenCalled();
+      expect(runAgentMock).not.toHaveBeenCalled();
+      expect(runStatePlanMock).toHaveBeenCalledOnce();
+      const [, registeredDispatch] = registerDispatchMock.mock.calls[0];
+      const [, , plan] = runStatePlanMock.mock.calls[0];
+      expect(registeredDispatch.branch).toBe("CORE-1525/Create-TMv2-HTTP-on-Hetzner");
+      expect(registeredDispatch.reviewPullRequests).toEqual([
+        expect.objectContaining({ url: pullRequestUrl, repoName: "transaction-monitor-2" }),
+      ]);
+      expect(registeredDispatch.grillGuidance).toContain("remove the retired SQS orchestration");
+      expect(plan.phases.some((phase: { type: string }) => phase.type === "plan-implement")).toBe(true);
+      expect(
+        mockLinearApiInstance.emitActivity.mock.calls.some(([, activity]: any[]) => activity?.type === "elicitation"),
+      ).toBe(false);
+    } finally {
+      clearPlanApproval(issueId);
+      clearGrill(issueId);
+    }
+  });
+
   it("routes a status-only transition to the configured delivery agent", async () => {
     const result = await postWebhook({
       type: "Issue",
@@ -2370,6 +3356,92 @@ describe("Issue.update dispatch flow", () => {
       "issue-routed",
       { delegateId: "vasile-id" },
     );
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+  });
+
+  it("self-delegates an un-delegated issue entering a configured triage state", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-self-routed",
+      identifier: "CORE-SELF-ROUTED",
+      state: { name: "Triage" },
+    });
+
+    const result = await postWebhook({
+      type: "Issue",
+      action: "update",
+      data: {
+        id: "issue-self-routed",
+        identifier: "CORE-SELF-ROUTED",
+        state: { name: "Triage" },
+      },
+      updatedFrom: { stateId: "backlog" },
+    }, "/linear/webhook", {
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "triage",
+        owners: { triage: "lil-agent-id", delivery: "vasile-id" },
+        stateOwners: { Triage: "triage", "Code Review": "delivery" },
+        selfDelegateStates: ["Triage"],
+      },
+    });
+
+    expect(result.status).toBe(200);
+    expect(mockLinearApiInstance.updateIssue).toHaveBeenCalledWith(
+      "issue-self-routed",
+      { delegateId: "lil-agent-id" },
+    );
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+  });
+
+  it("does not reclaim a triage ticket when LilAgent releases its delegation", async () => {
+    const result = await postWebhook({
+      type: "Issue",
+      action: "update",
+      data: {
+        id: "issue-triage-released",
+        identifier: "CORE-TRIAGE-RELEASED",
+        state: { name: "Triage" },
+        delegateId: null,
+      },
+      updatedFrom: { delegateId: "lil-agent-id" },
+    }, "/linear/webhook", {
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "triage",
+        owners: { triage: "lil-agent-id", delivery: "lil-coder-id" },
+        stateOwners: { Triage: "triage", "Code Review": "delivery" },
+        selfDelegateStates: ["Triage"],
+      },
+    });
+
+    expect(result.status).toBe(200);
+    expect(mockLinearApiInstance.updateIssue).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+  });
+
+  it("does not self-delegate an un-delegated triage ticket after a body edit", async () => {
+    const result = await postWebhook({
+      type: "Issue",
+      action: "update",
+      data: {
+        id: "issue-triage-body-edit",
+        identifier: "CORE-TRIAGE-BODY-EDIT",
+        state: { name: "Triage" },
+        delegateId: null,
+      },
+      updatedFrom: { description: "Description before the edit" },
+    }, "/linear/webhook", {
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "triage",
+        owners: { triage: "lil-agent-id", delivery: "lil-coder-id" },
+        stateOwners: { Triage: "triage", "Code Review": "delivery" },
+        selfDelegateStates: ["Triage"],
+      },
+    });
+
+    expect(result.status).toBe(200);
+    expect(mockLinearApiInstance.updateIssue).not.toHaveBeenCalled();
     expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
   });
 
@@ -2649,8 +3721,16 @@ describe("Issue.update dispatch flow", () => {
 // ---------------------------------------------------------------------------
 
 describe("Issue.create auto-triage", () => {
+  const postIssueCreate = (
+    payload: unknown,
+    pluginConfig: Record<string, unknown> = {},
+  ) => postWebhook(payload, "/linear/webhook", {
+    triage: { enabled: true },
+    ...pluginConfig,
+  });
+
   it("responds 200 and logs missing issue data", async () => {
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: null,
@@ -2661,10 +3741,28 @@ describe("Issue.create auto-triage", () => {
     expect(errorCalls.some((msg: string) => msg.includes("missing issue data"))).toBe(true);
   });
 
+  it("ignores issue creation when this profile does not own triage", async () => {
+    const result = await postWebhook({
+      type: "Issue",
+      action: "create",
+      data: {
+        id: "issue-create-triage-disabled",
+        identifier: "CORE-NO-TRIAGE",
+        title: "Delivery profile must ignore this issue",
+      },
+    }, "/linear/webhook", { triage: { enabled: false } });
+
+    expect(result.status).toBe(200);
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+    expect(runAgentMock).not.toHaveBeenCalled();
+    const infoCalls = (result.api.logger.info as any).mock.calls.map((c: any[]) => c[0]);
+    expect(infoCalls.some((msg: string) => msg.includes("triage capability disabled"))).toBe(true);
+  });
+
   it("deduplicates by issue ID", async () => {
     _markAsProcessedForTesting("issue-create:issue-create-dup");
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-create-dup", identifier: "ENG-ICD", title: "Dup" },
@@ -2678,7 +3776,7 @@ describe("Issue.create auto-triage", () => {
   it("skips when no Linear access token", async () => {
     resolveLinearTokenMock.mockReturnValue({ accessToken: null, source: "none" });
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-create-nt", identifier: "ENG-ICNT", title: "No Token" },
@@ -2689,10 +3787,45 @@ describe("Issue.create auto-triage", () => {
     expect(errorCalls.some((msg: string) => msg.includes("No Linear access token"))).toBe(true);
   });
 
+  it("self-delegates a new triage issue before the legacy triage flow", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: "issue-create-self-route",
+      identifier: "CORE-CREATE-ROUTE",
+      state: { name: "Triage" },
+    });
+
+    const result = await postIssueCreate({
+      type: "Issue",
+      action: "create",
+      data: {
+        id: "issue-create-self-route",
+        identifier: "CORE-CREATE-ROUTE",
+        title: "New triage ticket",
+        state: { name: "Triage" },
+      },
+    }, {
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "triage",
+        owners: { triage: "lil-agent-id", delivery: "vasile-id" },
+        stateOwners: { Triage: "triage", "Code Review": "delivery" },
+        selfDelegateStates: ["Triage"],
+      },
+    });
+
+    expect(result.status).toBe(200);
+    expect(mockLinearApiInstance.updateIssue).toHaveBeenCalledWith(
+      "issue-create-self-route",
+      { delegateId: "lil-agent-id" },
+    );
+    expect(mockLinearApiInstance.createSessionOnIssue).not.toHaveBeenCalled();
+    expect(runAgentMock).not.toHaveBeenCalled();
+  });
+
   it("skips when active run already exists for the issue", async () => {
     _addActiveRunForTesting("issue-create-active");
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-create-active", identifier: "ENG-ICA", title: "Active" },
@@ -2725,7 +3858,7 @@ describe("Issue.create auto-triage", () => {
       output: '```json\n{"estimate": 3, "labelIds": ["label-1"], "priority": 2, "assessment": "Medium bug fix"}\n```\n\nThis is a medium complexity bug fix.',
     });
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-triage", identifier: "ENG-TR", title: "Triage Test", creatorId: "creator-1" },
@@ -2750,7 +3883,7 @@ describe("Issue.create auto-triage", () => {
     });
     mockLinearApiInstance.getViewerId.mockResolvedValue("viewer-1");
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-bot-created", identifier: "ENG-BC", title: "Bot Issue", creatorId: "viewer-1" },
@@ -2776,7 +3909,7 @@ describe("Issue.create auto-triage", () => {
     mockLinearApiInstance.getViewerId.mockResolvedValue("viewer-1");
     isInPlanningModeMock.mockReturnValue(true);
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-plan-skip", identifier: "ENG-PLS", title: "Planning Skip", creatorId: "creator-1" },
@@ -2805,7 +3938,7 @@ describe("Issue.create auto-triage", () => {
       output: "Agent failed",
     });
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-triage-fail", identifier: "ENG-TF", title: "Triage Fail", creatorId: "creator-1" },
@@ -2835,7 +3968,7 @@ describe("Issue.create auto-triage", () => {
     mockLinearApiInstance.getViewerId.mockResolvedValue("viewer-1");
     runAgentMock.mockRejectedValue(new Error("triage exploded"));
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-triage-exc", identifier: "ENG-TE", title: "Triage Exception", creatorId: "creator-1" },
@@ -2865,7 +3998,7 @@ describe("Issue.create auto-triage", () => {
       output: "Simple triage response without JSON",
     });
 
-    const result = await postWebhook({
+    const result = await postIssueCreate({
       type: "Issue",
       action: "create",
       data: { id: "issue-triage-nosess", identifier: "ENG-TNS", title: "No Session Triage", creatorId: "creator-1" },
@@ -3172,6 +4305,66 @@ describe("handleCloseIssue via close_issue intent", () => {
 // ---------------------------------------------------------------------------
 
 describe("handleDispatch via a newly created delegation session", () => {
+  it("executes a LilAgent branch handoff as maintenance without planning", async () => {
+    const issueId = "issue-managed-branch";
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: issueId,
+      identifier: "EXP-1826",
+      title: "Clean up the mess with the order count",
+      description: "Existing implementation is complete.",
+      state: { name: "Ready to Deploy", type: "started" },
+      delegate: { id: "viewer-1", name: "LilCoder" },
+      team: { id: "team-exp", key: "EXP" },
+      labels: { nodes: [] },
+      comments: { nodes: [] },
+      attachments: { nodes: [] },
+      project: null,
+    });
+    takeCodingSessionHandoffMock.mockReturnValueOnce({
+      id: "handoff-1",
+      issueId,
+      issueIdentifier: "EXP-1826",
+      operation: "rename_branch",
+      instruction: "Rename the branch only.",
+      targetBranch: "EXP-1826/Order-Count-Refactor",
+      requestedAt: "2026-07-17T10:00:00.000Z",
+      requestedBy: "lilagent",
+    });
+    getContainerRecordMock.mockReturnValueOnce({
+      issueIdentifier: "EXP-1826",
+      containerName: "openclaw-linear-EXP-1826",
+      repos: ["ld-shopify"],
+      branch: "EXP-1826/Clean-Up-The-Mess-With-The",
+      createdAtMs: 1,
+      lastUsedMs: 2,
+    });
+    ensureContainerAliveMock.mockResolvedValueOnce("openclaw-linear-EXP-1826");
+
+    const result = await postDelegationSession(
+      { id: issueId, identifier: "EXP-1826", title: "Clean up order count" },
+      { codingSessionManagement: { handoffPath: "/tmp/handoffs.json" } },
+      "session-managed-branch",
+    );
+
+    expect(result.status).toBe(200);
+    await vi.waitFor(() => expect(renameBranchInContainerMock).toHaveBeenCalledOnce());
+    expect(renameBranchInContainerMock).toHaveBeenCalledWith(
+      "openclaw-linear-EXP-1826",
+      "ld-shopify",
+      "EXP-1826/Order-Count-Refactor",
+      expect.any(Object),
+    );
+    expect(runStatePlanMock).not.toHaveBeenCalled();
+    expect(assessTierMock).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.completeSession).toHaveBeenCalledWith(
+      "session-managed-branch",
+      expect.stringContaining("EXP-1826/Order-Count-Refactor"),
+    );
+    expect(mockLinearApiInstance.updateIssue).toHaveBeenCalledWith(issueId, {
+      delegateId: null,
+    });
+  });
+
   it("uses webhook appUserId instead of the OAuth viewer to identify delegation", async () => {
     const issueId = "issue-app-user-delegation";
     mockLinearApiInstance.getViewerId.mockResolvedValue("oauth-human-viewer");
@@ -3191,7 +4384,7 @@ describe("handleDispatch via a newly created delegation session", () => {
 
     const result = await postDelegationSession(
       { id: issueId, identifier: "CORE-APP", title: "App user delegation" },
-      { orchestrationMode: "stateplan", grillMode: "off" },
+      { grillMode: "off" },
       "session-app-user-delegation",
       "linear-agent-app-user",
     );
@@ -3237,7 +4430,7 @@ describe("handleDispatch via a newly created delegation session", () => {
     try {
       const result = await postDelegationSession(
         { id: issueId, identifier: "CORE-SYNTH", title: "Resume synthesis" },
-        { orchestrationMode: "stateplan", grillMode: "off" },
+        { grillMode: "off" },
         "session-resume-synthesis",
       );
 
@@ -3297,7 +4490,6 @@ describe("handleDispatch via a newly created delegation session", () => {
       }),
     });
     const pluginConfig = {
-      orchestrationMode: "stateplan",
       repoSelectionMode: "always",
       grillMode: "on",
       repos: {
@@ -3330,12 +4522,85 @@ describe("handleDispatch via a newly created delegation session", () => {
     expect(repoAsk?.[1]?.body).toContain("ld-shopify-admin");
   });
 
+  it("still invokes Apex with grill-me when prior session context exists", async () => {
+    const issueId = "issue-prior-context-grill";
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue({
+      id: issueId,
+      identifier: "CORE-GRILL",
+      title: "Clarify the resumed implementation",
+      description: "Change order-count behavior without regressing existing shops.",
+      state: { name: "In Progress", type: "started" },
+      delegate: { id: "viewer-1", name: "Vasile" },
+      team: { id: "team-core", key: "CORE" },
+      labels: { nodes: [] },
+      comments: { nodes: [] },
+      attachments: { nodes: [] },
+      project: null,
+    });
+    mockLinearApiInstance.listAgentSessions.mockResolvedValue([{
+      id: "session-prior-grill",
+      createdAt: "2026-07-16T10:00:00.000Z",
+      status: "complete",
+      summary: "The earlier run identified the order statistics module.",
+      plan: null,
+      url: null,
+      pullRequests: [],
+      activities: [],
+    }]);
+    runAgentMock
+      .mockResolvedValueOnce({
+        success: true,
+        output: JSON.stringify({
+          repos: ["transaction-monitor-2"],
+          brief: "Continue in the order statistics module.",
+        }),
+      })
+      .mockResolvedValueOnce({
+        success: true,
+        output: JSON.stringify({
+          question: "Should existing historical counts be backfilled? Recommended: no, to keep this change runtime-only.",
+          options: ["No backfill", "Backfill historical counts"],
+        }),
+      });
+
+    const result = await postDelegationSession(
+      { id: issueId, identifier: "CORE-GRILL", title: "Clarify the resumed implementation" },
+      {
+        grillMode: "on",
+        codingLeadAgentId: "apex",
+        repos: {
+          "transaction-monitor-2": { path: "/root/repos/transaction-monitor-2" },
+        },
+      },
+      "session-current-grill",
+    );
+
+    expect(result.status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const grillCall = runAgentMock.mock.calls.find(
+      ([args]: any[]) => args.sessionId === "linear-apex-CORE-GRILL",
+    )?.[0];
+    expect(grillCall).toEqual(expect.objectContaining({
+      agentId: "apex",
+      message: expect.stringContaining("$grill-me"),
+    }));
+    expect(runStatePlanMock).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.emitActivity).toHaveBeenCalledWith(
+      "session-current-grill",
+      expect.objectContaining({
+        type: "elicitation",
+        body: expect.stringContaining("historical counts"),
+      }),
+      expect.anything(),
+    );
+    clearGrill(issueId);
+  });
+
   it("clears stale interactive state and binds work to the new session", async () => {
     const issueId = "issue-pending-resume";
     const oldSessionId = "session-pending-resume";
     const newSessionId = "session-new-delegation";
     const pluginConfig = {
-      orchestrationMode: "stateplan",
       grillMode: "off",
       repos: {
         "transaction-monitor-2": {
@@ -3398,7 +4663,6 @@ describe("handleDispatch via a newly created delegation session", () => {
   it("enters review directly and checks out the attached PR without resume, repo selection, or grilling", async () => {
     const pullRequestUrl = "https://github.com/littledata/ld-shopify/pull/1740";
     const pluginConfig = {
-      orchestrationMode: "stateplan",
       repoSelectionMode: "always",
       grillMode: "on",
       repos: {

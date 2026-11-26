@@ -7,7 +7,7 @@
  * - runPlanAudit: validates the plan before finalizing
  */
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
-import { loadRawPromptYaml } from "./pipeline.js";
+import { loadPlannerPrompts } from "./prompt-config.js";
 import type { LinearAgentApi } from "../api/linear-api.js";
 import { runAgent } from "../agent/agent.js";
 import {
@@ -36,41 +36,6 @@ export interface PlannerContext {
   api: OpenClawPluginApi;
   linearApi: LinearAgentApi;
   pluginConfig?: Record<string, unknown>;
-}
-
-interface PlannerPrompts {
-  system: string;
-  interview: string;
-  audit_prompt: string;
-  welcome: string;
-  review: string;
-}
-
-// ---------------------------------------------------------------------------
-// Prompt loading
-// ---------------------------------------------------------------------------
-
-function loadPlannerPrompts(pluginConfig?: Record<string, unknown>): PlannerPrompts {
-  const defaults: PlannerPrompts = {
-    system: "You are a product planning specialist. Interview the user about features and create Linear issues.",
-    interview: "Project: {{projectName}}\n\nPlan:\n{{planSnapshot}}\n\nUser said: {{userMessage}}\n\nContinue planning.",
-    audit_prompt: "Run audit_plan for {{projectName}}.",
-    welcome: "Entering planning mode for **{{projectName}}**. What are the main feature areas?",
-    review: "Plan for {{projectName}} passed checks. {{reviewModel}} recommends:\n{{crossModelFeedback}}\n\nReview and suggest changes, then invite the user to approve.",
-  };
-
-  const parsed = loadRawPromptYaml(pluginConfig);
-  if (parsed?.planner) {
-    return {
-      system: parsed.planner.system ?? defaults.system,
-      interview: parsed.planner.interview ?? defaults.interview,
-      audit_prompt: parsed.planner.audit_prompt ?? defaults.audit_prompt,
-      welcome: parsed.planner.welcome ?? defaults.welcome,
-      review: parsed.planner.review ?? defaults.review,
-    };
-  }
-
-  return defaults;
 }
 
 // ---------------------------------------------------------------------------

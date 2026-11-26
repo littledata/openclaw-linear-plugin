@@ -34,6 +34,7 @@ import { createProgressEmitter, formatActivityLogLine, type CliResult, type OnPr
 import { formatCodexCommandOutput, mapCodexEventToActivity } from "../tools/codex-tool.js";
 import { listContainerRecords, removeContainerRecord, selectIdleExpired } from "./container-registry.js";
 import {
+  getGitHubAppToken,
   getGitHubAppTokenForRepositories,
   githubAuthenticationEnvironment,
   invalidateGitHubAppToken,
@@ -49,6 +50,7 @@ export const REPOS_RO_MOUNT = "/repos-ro";
 export const CLAW_MOUNT = "/work/.claw";
 /** Default container time-to-live from creation (24h) — reaped after. */
 export const CONTAINER_TTL_MS = 24 * 60 * 60_000;
+const ENVIRONMENT_VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 // ---------------------------------------------------------------------------
 // Pure helpers (unit-tested)
@@ -63,6 +65,38 @@ export function containerNameForIssue(issueIdentifier: string): string {
 /** In-container writable working dir for a cloned repo. */
 export function repoWorkdir(repoName: string): string {
   return `${WORK_ROOT}/${repoName}`;
+}
+
+/**
+ * Build Docker exec arguments for host environment variables explicitly
+ * allowlisted in plugin config. Docker receives names only (`-e NAME`) and
+ * copies values from the gateway process, keeping secrets out of argv, plugin
+ * config, container metadata, prompts, and logs.
+ * @param pluginConfig - plugin config containing `containerEnvAllowlist`
+ * @returns Docker `exec` arguments for the configured variables
+ * @throws when a name is invalid or a configured variable is unavailable
+ */
+export function containerEnvironmentArgs(
+  pluginConfig?: Record<string, unknown>,
+): string[] {
+  const configured = pluginConfig?.containerEnvAllowlist;
+  if (configured == null) return [];
+  if (!Array.isArray(configured)) {
+    throw new Error("containerEnvAllowlist must be an array of environment variable names");
+  }
+
+  const names = [...new Set(configured.map((name) => String(name).trim()))];
+  const invalid = names.filter((name) => !ENVIRONMENT_VARIABLE_NAME.test(name));
+  if (invalid.length) {
+    throw new Error(`Invalid container environment variable name(s): ${invalid.join(", ")}`);
+  }
+  const missing = names.filter((name) => !process.env[name]);
+  if (missing.length) {
+    throw new Error(
+      `Missing required gateway environment variable(s) for container execution: ${missing.join(", ")}`,
+    );
+  }
+  return names.flatMap((name) => ["-e", name]);
 }
 
 export interface ContainerStartSpec {
@@ -207,6 +241,30 @@ export const CHECKOUT_PR_SCRIPT = [
   'git -C "$REPO_DIR" reset --hard FETCH_HEAD',
 ].join("\n");
 
+/** Check out the writable source branch behind an existing PR for remediation. */
+export const CHECKOUT_PR_REMEDIATION_SCRIPT = [
+  "set -eu",
+  'cd "$REPO_DIR"',
+  'if [ -n "$(git status --porcelain)" ]; then echo "cannot refresh PR head: working tree has uncommitted changes" >&2; exit 3; fi',
+  'HEAD_BRANCH=$(gh pr view "$PR_URL" --repo "$REPOSITORY" --json headRefName --jq .headRefName)',
+  'test -n "$HEAD_BRANCH"',
+  'git remote set-url origin "$REMOTE_URL"',
+  'git fetch --force origin "$HEAD_BRANCH"',
+  'git checkout -B "$HEAD_BRANCH" FETCH_HEAD >&2',
+  'git reset --hard FETCH_HEAD >&2',
+  'printf "%s" "$HEAD_BRANCH"',
+].join("\n");
+
+/** Read the PR conversation and inline review comments for remediation input. */
+export const READ_PR_REMEDIATION_CONTEXT_SCRIPT = [
+  "set -eu",
+  'cd "$REPO_DIR"',
+  'printf "PR OVERVIEW AND CONVERSATION\\n"',
+  'gh pr view "$PR_URL" --repo "$REPOSITORY" --comments',
+  'printf "\\nINLINE REVIEW COMMENTS\\n"',
+  'gh api --paginate "repos/$REPOSITORY/pulls/$PR_NUMBER/comments" --jq \'.[] | {author: .user.login, path, line, side, body, created_at, in_reply_to_id}\'',
+].join("\n");
+
 /** Publish a persistent GitHub PR review comment from inside the ticket sandbox. */
 export const PUBLISH_PR_REVIEW_SCRIPT = [
   "set -eu",
@@ -244,6 +302,41 @@ export const GIT_STATUS_SCRIPT = [
   'AHEAD=0; if [ -n "$BASE" ]; then AHEAD=$(git rev-list --count "$BASE"..HEAD 2>/dev/null || echo 0); fi',
   'printf "\\nCOMMITS_AHEAD=%s\\n" "$AHEAD"',
 ].join("; ");
+
+/**
+ * Emit every commit message on the ticket branch (oldest→newest) for PR-body
+ * assembly. Uses the same BASE resolution as {@link GIT_STATUS_SCRIPT}; each
+ * message is wrapped in COMMIT<<…>> delimiters so multi-line bodies survive.
+ */
+export const BRANCH_LOG_SCRIPT = [
+  'cd "$REPO_DIR"',
+  'BASE=$(git rev-parse refs/openclaw/base 2>/dev/null || git merge-base HEAD refs/remotes/origin/HEAD 2>/dev/null || true)',
+  'RANGE=HEAD; if [ -n "$BASE" ]; then RANGE="$BASE..HEAD"; fi',
+  'git log --reverse --pretty=format:"COMMIT<<%n%B%n>>%n" "$RANGE" 2>/dev/null || true',
+].join("; ");
+
+/** Parse the output produced by {@link BRANCH_LOG_SCRIPT} into commit messages. */
+export function parseBranchCommitMessages(output: string): string[] {
+  const messages: string[] = [];
+  const re = /COMMIT<<\n([\s\S]*?)\n>>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(output)) !== null) {
+    const msg = m[1].trim();
+    if (msg) messages.push(msg);
+  }
+  return messages;
+}
+
+/**
+ * Read every commit message on the ticket branch (oldest→newest) for a repo.
+ * @param name - ticket container name
+ * @param repoName - repository whose branch log to read
+ * @returns commit messages in chronological order (empty if none/unavailable)
+ */
+export function containerBranchCommitMessages(name: string, repoName: string): string[] {
+  const r = dockerSync(["exec", "-e", `REPO_DIR=${repoWorkdir(repoName)}`, name, "sh", "-c", BRANCH_LOG_SCRIPT]);
+  return parseBranchCommitMessages(r.stdout);
+}
 
 /**
  * Shell script to publish committed work and open (or locate) its PR. Reads
@@ -620,6 +713,266 @@ export async function checkoutPullRequestInContainer(
 }
 
 /**
+ * Check out an existing PR's real writable head branch for implementation
+ * remediation. Unlike the review checkout, this preserves the branch name so
+ * later commits are pushed back to the same PR.
+ * @param name - ticket container name
+ * @param repo - configured repository key
+ * @param pullRequestUrl - canonical GitHub pull request URL
+ * @param pullRequestNumber - GitHub pull request number
+ * @param pluginConfig - OpenClaw plugin configuration
+ * @returns checkout result whose stdout is the PR head branch
+ */
+export async function checkoutPullRequestForRemediationInContainer(
+  name: string,
+  repo: string,
+  pullRequestUrl: string,
+  pullRequestNumber: number,
+  pluginConfig?: Record<string, unknown>,
+): Promise<DockerResult> {
+  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/\d+(?:[/?#].*)?$/i.exec(pullRequestUrl.trim());
+  if (!match || !Number.isInteger(pullRequestNumber) || pullRequestNumber < 1) {
+    return { status: 2, stdout: "", stderr: `invalid GitHub pull request: ${pullRequestUrl}` };
+  }
+  const repository = `${match[1]}/${match[2].replace(/\.git$/i, "")}`;
+  const expectedRepository = resolveGitHubRepository(repo, pluginConfig);
+  if (repository.toLowerCase() !== expectedRepository.toLowerCase()) {
+    return {
+      status: 2,
+      stdout: "",
+      stderr: `pull request repository ${repository} does not match configured repository ${expectedRepository}`,
+    };
+  }
+  const remoteUrl = `https://github.com/${repository}.git`;
+  return runAuthenticatedDockerOperation(
+    "coding",
+    repository,
+    pluginConfig,
+    (authenticationArgs) => [
+      "exec",
+      ...authenticationArgs,
+      "-e", `REPO_DIR=${repoWorkdir(repo)}`,
+      "-e", `REMOTE_URL=${remoteUrl}`,
+      "-e", `PR_URL=${pullRequestUrl.trim()}`,
+      "-e", `PR_NUMBER=${pullRequestNumber}`,
+      "-e", `REPOSITORY=${repository}`,
+      name,
+      "sh", "-c", CHECKOUT_PR_REMEDIATION_SCRIPT,
+    ],
+    120_000,
+  );
+}
+
+/**
+ * Read an existing PR's conversation and line comments inside its authenticated
+ * ticket container so Apex receives structured remediation context.
+ * @param name - ticket container name
+ * @param repo - configured repository key
+ * @param pullRequestUrl - canonical GitHub pull request URL
+ * @param pullRequestNumber - GitHub pull request number
+ * @param pluginConfig - OpenClaw plugin configuration
+ * @returns the captured review context
+ */
+export async function readPullRequestRemediationContextInContainer(
+  name: string,
+  repo: string,
+  pullRequestUrl: string,
+  pullRequestNumber: number,
+  pluginConfig?: Record<string, unknown>,
+): Promise<DockerResult> {
+  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/\d+(?:[/?#].*)?$/i.exec(pullRequestUrl.trim());
+  if (!match || !Number.isInteger(pullRequestNumber) || pullRequestNumber < 1) {
+    return { status: 2, stdout: "", stderr: `invalid GitHub pull request: ${pullRequestUrl}` };
+  }
+  const repository = `${match[1]}/${match[2].replace(/\.git$/i, "")}`;
+  const expectedRepository = resolveGitHubRepository(repo, pluginConfig);
+  if (repository.toLowerCase() !== expectedRepository.toLowerCase()) {
+    return {
+      status: 2,
+      stdout: "",
+      stderr: `pull request repository ${repository} does not match configured repository ${expectedRepository}`,
+    };
+  }
+  return runAuthenticatedDockerOperation(
+    "coding",
+    repository,
+    pluginConfig,
+    (authenticationArgs) => [
+      "exec",
+      ...authenticationArgs,
+      "-e", `REPO_DIR=${repoWorkdir(repo)}`,
+      "-e", `PR_URL=${pullRequestUrl.trim()}`,
+      "-e", `PR_NUMBER=${pullRequestNumber}`,
+      "-e", `REPOSITORY=${repository}`,
+      name,
+      "sh", "-c", READ_PR_REMEDIATION_CONTEXT_SCRIPT,
+    ],
+    60_000,
+  );
+}
+
+/**
+ * Select unresolved threads whose root comment belongs to the reviewer App.
+ * GitHub inconsistently exposes App authors with and without a `[bot]` suffix,
+ * so both sides are normalized before comparison.
+ * @param reviewerLogin - authenticated reviewer App viewer login
+ * @param threads - review-thread ownership summaries
+ * @returns reviewer-owned unresolved thread node ids
+ */
+export function reviewerOwnedUnresolvedThreadIds(
+  reviewerLogin: string,
+  threads: Array<{
+    id: string;
+    isResolved: boolean;
+    comments?: { nodes?: Array<{ author?: { login?: string } | null }> };
+  }>,
+): string[] {
+  const normalizeLogin = (login: string): string => login.toLowerCase().replace(/\[bot\]$/i, "");
+  const reviewer = normalizeLogin(reviewerLogin);
+  return threads
+    .filter((thread) => !thread.isResolved)
+    .filter((thread) => {
+      const rootAuthor = thread.comments?.nodes?.[0]?.author?.login;
+      return Boolean(rootAuthor && normalizeLogin(rootAuthor) === reviewer);
+    })
+    .map((thread) => thread.id);
+}
+
+/**
+ * Resolve addressed review threads owned by the reviewer GitHub App.
+ * Human-authored and other-bot threads are deliberately excluded by comparing
+ * each thread's root author with the authenticated App viewer.
+ * @param _name - ticket container name retained for the shared PR-operation interface
+ * @param repo - configured repository key
+ * @param pullRequestUrl - canonical GitHub pull request URL
+ * @param pullRequestNumber - GitHub pull request number
+ * @param pluginConfig - OpenClaw plugin configuration
+ * @returns reconciliation result as JSON in stdout
+ */
+export async function resolveReviewerThreadsInContainer(
+  _name: string,
+  repo: string,
+  pullRequestUrl: string,
+  pullRequestNumber: number,
+  pluginConfig?: Record<string, unknown>,
+): Promise<DockerResult> {
+  const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/\d+(?:[/?#].*)?$/i.exec(pullRequestUrl.trim());
+  if (!match || !Number.isInteger(pullRequestNumber) || pullRequestNumber < 1) {
+    return { status: 2, stdout: "", stderr: `invalid GitHub pull request: ${pullRequestUrl}` };
+  }
+  const owner = match[1];
+  const repositoryName = match[2].replace(/\.git$/i, "");
+  const repository = `${owner}/${repositoryName}`;
+  const expectedRepository = resolveGitHubRepository(repo, pluginConfig);
+  if (repository.toLowerCase() !== expectedRepository.toLowerCase()) {
+    return {
+      status: 2,
+      stdout: "",
+      stderr: `pull request repository ${repository} does not match configured repository ${expectedRepository}`,
+    };
+  }
+  const endpoint = "https://api.github.com/graphql";
+  const headers = (token: string) => ({
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  });
+  const query = `query($owner: String!, $repo: String!, $number: Int!) {
+    viewer { login }
+    repository(owner: $owner, name: $repo) {
+      pullRequest(number: $number) {
+        reviewThreads(first: 100) {
+          pageInfo { hasNextPage }
+          nodes { id isResolved comments(first: 1) { nodes { author { login } } } }
+        }
+      }
+    }
+  }`;
+  const mutation = `mutation($threadId: ID!) {
+    resolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } }
+  }`;
+  try {
+    // Read ownership with the reviewer identity, but mutate with the coding App:
+    // GitHub allows thread resolution to a PR author/repository writer, while
+    // the intentionally read-only reviewer App is rejected by the mutation.
+    const reviewerToken = await getGitHubAppToken("reviewer", repository, pluginConfig);
+    const threadResponse = await fetch(endpoint, {
+      method: "POST",
+      headers: headers(reviewerToken),
+      body: JSON.stringify({
+        query,
+        variables: { owner, repo: repositoryName, number: pullRequestNumber },
+      }),
+    });
+    const threadPayload = await threadResponse.json() as {
+      data?: {
+        viewer?: { login?: string };
+        repository?: {
+          pullRequest?: {
+            reviewThreads?: {
+              pageInfo?: { hasNextPage?: boolean };
+              nodes?: Array<{
+                id: string;
+                isResolved: boolean;
+                comments?: { nodes?: Array<{ author?: { login?: string } | null }> };
+              }>;
+            };
+          };
+        };
+      };
+      errors?: Array<{ message?: string }>;
+      message?: string;
+    };
+    if (!threadResponse.ok || threadPayload.errors?.length) {
+      throw new Error(
+        `thread query failed (${threadResponse.status}): ${threadPayload.errors?.map((e) => e.message).filter(Boolean).join("; ") || threadPayload.message || "invalid response"}`,
+      );
+    }
+    const reviewer = threadPayload.data?.viewer?.login;
+    const reviewThreads = threadPayload.data?.repository?.pullRequest?.reviewThreads;
+    if (!reviewer || !reviewThreads?.nodes) throw new Error("thread query omitted reviewer or pull request data");
+    if (reviewThreads.pageInfo?.hasNextPage) {
+      throw new Error("more than 100 review threads; refusing partial reconciliation");
+    }
+    const reviewerLogin = reviewer.toLowerCase().replace(/\[bot\]$/i, "");
+    const threadIds = reviewerOwnedUnresolvedThreadIds(reviewer, reviewThreads.nodes);
+
+    if (threadIds.length) {
+      const codingToken = await getGitHubAppToken("coding", repository, pluginConfig);
+      for (const threadId of threadIds) {
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: headers(codingToken),
+          body: JSON.stringify({ query: mutation, variables: { threadId } }),
+        });
+        const payload = await response.json() as {
+          data?: { resolveReviewThread?: { thread?: { isResolved?: boolean } } };
+          errors?: Array<{ message?: string }>;
+          message?: string;
+        };
+        if (
+          !response.ok ||
+          payload.errors?.length ||
+          payload.data?.resolveReviewThread?.thread?.isResolved !== true
+        ) {
+          throw new Error(
+            `thread ${threadId} resolution failed (${response.status}): ${payload.errors?.map((e) => e.message).filter(Boolean).join("; ") || payload.message || "invalid response"}`,
+          );
+        }
+      }
+    }
+    return {
+      status: 0,
+      stdout: JSON.stringify({ reviewer: reviewerLogin, resolved: threadIds.length }),
+      stderr: "",
+    };
+  } catch (error) {
+    return { status: 1, stdout: "", stderr: String(error) };
+  }
+}
+
+/**
  * Publish a review comment on a linked PR using the container's authenticated
  * GitHub CLI. Keeping this inside the ticket container uses the same credentials
  * and repository context as implementation/review work.
@@ -688,6 +1041,7 @@ export interface ContainerCommandResult {
  * @param command - the shell command line to run
  * @param cwd - working directory inside the container (default /work)
  * @param timeoutMs - max runtime (default 10 min)
+ * @param pluginConfig - plugin config containing the container environment allowlist
  * @returns exit code + captured stdout/stderr
  */
 export function execInContainer(
@@ -695,9 +1049,18 @@ export function execInContainer(
   command: string,
   cwd: string = WORK_ROOT,
   timeoutMs: number = 600_000,
+  pluginConfig?: Record<string, unknown>,
 ): ContainerCommandResult {
+  const environmentArgs = containerEnvironmentArgs(pluginConfig);
   const r = dockerSync(
-    ["exec", "-w", cwd, "-e", `AGENT_CMD=${command}`, name, "sh", "-c", 'eval "$AGENT_CMD"'],
+    [
+      "exec",
+      ...environmentArgs,
+      "-w", cwd,
+      "-e", `AGENT_CMD=${command}`,
+      name,
+      "sh", "-c", 'eval "$AGENT_CMD"',
+    ],
     { timeoutMs },
   );
   return { exitCode: r.status ?? -1, stdout: r.stdout, stderr: r.stderr };
@@ -725,6 +1088,7 @@ export async function execAuthenticatedInContainer(
   pluginConfig?: Record<string, unknown>,
 ): Promise<ContainerCommandResult> {
   const repositories = repoNames.map((repo) => resolveGitHubRepository(repo, pluginConfig));
+  const environmentArgs = containerEnvironmentArgs(pluginConfig);
   const r = await runAuthenticatedDockerOperation(
     role,
     repositories,
@@ -732,6 +1096,7 @@ export async function execAuthenticatedInContainer(
     (authenticationArgs) => [
       "exec",
       ...authenticationArgs,
+      ...environmentArgs,
       "-w", cwd,
       "-e", `AGENT_CMD=${command}`,
       name,
@@ -741,6 +1106,94 @@ export async function execAuthenticatedInContainer(
   );
   return { exitCode: r.status, stdout: r.stdout, stderr: r.stderr };
 }
+
+/**
+ * Rename one ticket repository branch locally and on GitHub while preserving
+ * an existing pull request through GitHub's branch-rename API.
+ * @param name - ticket container name
+ * @param repoName - configured repository key
+ * @param newBranch - validated target branch
+ * @param pluginConfig - OpenClaw plugin configuration
+ * @returns command result with the short-lived GitHub token redacted
+ */
+export async function renameBranchInContainer(
+  name: string,
+  repoName: string,
+  newBranch: string,
+  pluginConfig?: Record<string, unknown>,
+): Promise<ContainerCommandResult> {
+  const repository = resolveGitHubRepository(repoName, pluginConfig);
+  const environmentArgs = containerEnvironmentArgs(pluginConfig);
+  const result = await runAuthenticatedDockerOperation(
+    "coding",
+    repository,
+    pluginConfig,
+    (authenticationArgs) => [
+      "exec",
+      ...authenticationArgs,
+      ...environmentArgs,
+      "-e", `REPO_DIR=${repoWorkdir(repoName)}`,
+      "-e", `NEW_BRANCH=${newBranch}`,
+      "-e", `REPOSITORY=${repository}`,
+      "-e", `REMOTE_URL=https://github.com/${repository}.git`,
+      name,
+      "sh",
+      "-c",
+      RENAME_BRANCH_SCRIPT,
+    ],
+    120_000,
+  );
+  return {
+    exitCode: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  };
+}
+
+/** Environment-only script used by {@link renameBranchInContainer}. */
+export const RENAME_BRANCH_SCRIPT = [
+  "set -eu",
+  'cd "$REPO_DIR"',
+  'OLD_BRANCH="$(git branch --show-current)"',
+  'if [ -z "$OLD_BRANCH" ]; then echo "detached HEAD cannot be renamed" >&2; exit 4; fi',
+  'if [ "$OLD_BRANCH" = "$NEW_BRANCH" ]; then echo "UNCHANGED $NEW_BRANCH"; exit 0; fi',
+  'git check-ref-format --branch "$NEW_BRANCH" >/dev/null',
+  'git remote set-url origin "$REMOTE_URL"',
+  'OLD_REMOTE=0; NEW_REMOTE=0',
+  'git ls-remote --exit-code --heads origin "$OLD_BRANCH" >/dev/null 2>&1 && OLD_REMOTE=1 || true',
+  'git ls-remote --exit-code --heads origin "$NEW_BRANCH" >/dev/null 2>&1 && NEW_REMOTE=1 || true',
+  'if [ "$OLD_REMOTE" -eq 1 ] && [ "$NEW_REMOTE" -eq 1 ]; then',
+  '  echo "both old and target branches already exist on origin" >&2; exit 5',
+  'fi',
+  'REMOTE_RENAMED=0; LOCAL_RENAMED=0',
+  'rollback_rename() {',
+  '  code=$?',
+  '  if [ "$code" -ne 0 ]; then',
+  '    if [ "$LOCAL_RENAMED" -eq 1 ]; then git branch -m "$OLD_BRANCH" >/dev/null 2>&1 || true; fi',
+  '    if [ "$REMOTE_RENAMED" -eq 1 ]; then',
+  '      NEW_BRANCH_ARG="$NEW_BRANCH" NEW_ENCODED="$(NEW_BRANCH_ARG="$NEW_BRANCH" node -e \"process.stdout.write(encodeURIComponent(process.env.NEW_BRANCH_ARG))\")"',
+  '      gh api --method POST "repos/$REPOSITORY/branches/$NEW_ENCODED/rename" -f "new_name=$OLD_BRANCH" >/dev/null 2>&1 || true',
+  '    fi',
+  '  fi',
+  '  exit "$code"',
+  '}',
+  'trap rollback_rename EXIT',
+  'if [ "$OLD_REMOTE" -eq 1 ]; then',
+  '  OLD_BRANCH_ARG="$OLD_BRANCH" OLD_ENCODED="$(OLD_BRANCH_ARG="$OLD_BRANCH" node -e \"process.stdout.write(encodeURIComponent(process.env.OLD_BRANCH_ARG))\")"',
+  '  gh api --method POST "repos/$REPOSITORY/branches/$OLD_ENCODED/rename" -f "new_name=$NEW_BRANCH" >/dev/null',
+  '  REMOTE_RENAMED=1',
+  'fi',
+  'git branch -m "$NEW_BRANCH"',
+  'LOCAL_RENAMED=1',
+  'if [ "$OLD_REMOTE" -eq 0 ] && [ "$NEW_REMOTE" -eq 0 ]; then',
+  '  git push -u origin "$NEW_BRANCH" >/dev/null',
+  'else',
+  '  git fetch origin "$NEW_BRANCH" >/dev/null 2>&1',
+  '  git branch --set-upstream-to="origin/$NEW_BRANCH" "$NEW_BRANCH" >/dev/null',
+  'fi',
+  'trap - EXIT',
+  'echo "RENAMED $OLD_BRANCH $NEW_BRANCH"',
+].join("\n");
 
 /**
  * Write a file inside the container (content base64-piped so any bytes/quotes
@@ -1001,7 +1454,21 @@ export async function execCodexInContainer(opts: ExecCodexOpts): Promise<CliResu
       };
     }
   }
-  const args = ["exec", ...authenticationArgs, "-e", `PROMPT=${prompt}`, containerName, "sh", "-c", inner];
+  let environmentArgs: string[];
+  try {
+    environmentArgs = containerEnvironmentArgs(opts.pluginConfig);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return { success: false, output: message, error: "container_environment_unavailable" };
+  }
+  const args = [
+    "exec",
+    ...authenticationArgs,
+    ...environmentArgs,
+    "-e", `PROMPT=${prompt}`,
+    containerName,
+    "sh", "-c", inner,
+  ];
   const progressHeader = `[container:${containerName}] ${workdir}\n$ ${inner.slice(0, 300)}\n\nPrompt: ${prompt.slice(0, 300)}`;
 
   if (linearApi && agentSessionId) {

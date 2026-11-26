@@ -6,11 +6,11 @@ This plugin connects [OpenClaw](https://github.com/openclaw/openclaw) agents to 
 
 1. Fork and clone the repository.
 2. Install dependencies: `pnpm install` (or `npm install`).
-3. Read [docs/architecture.md](docs/architecture.md) for how webhooks, pipelines, and tools fit together.
+3. Read the architecture and configuration sections in [README.md](README.md).
 
 ## Development
 
-TypeScript plugin loaded by OpenClaw at runtime (no build step). Source files live in `src/`.
+TypeScript plugin compiled into `dist/` and loaded by OpenClaw at runtime. Source files live in `src/`.
 
 ### Key files
 
@@ -18,7 +18,8 @@ TypeScript plugin loaded by OpenClaw at runtime (no build step). Source files li
 |------|---------|
 | `index.ts` | Plugin entry point -- registers routes, tools, services |
 | `src/pipeline/webhook.ts` | Event router -- routes Linear webhook events to handlers |
-| `src/pipeline/pipeline.ts` | Worker-audit pipeline: spawnWorker, triggerAudit, processVerdict |
+| `src/pipeline/orchestrator.ts` | State-driven specialist delivery pipeline |
+| `src/pipeline/state-plan.ts` | Linear workflow-state to phase-plan resolution |
 | `src/pipeline/dag-dispatch.ts` | DAG-based project dispatch |
 | `src/tools/code-tool.ts` | Unified `code_run` tool with multi-backend dispatch |
 | `src/infra/codex-worktree.ts` | Git worktree management for isolated code runs |
@@ -26,7 +27,7 @@ TypeScript plugin loaded by OpenClaw at runtime (no build step). Source files li
 
 ## Testing
 
-319 tests across 20 files. Shared test helpers live in `src/__test__/helpers.ts`.
+Shared test helpers live in `src/__test__/helpers.ts`.
 
 ```bash
 # Run all tests
@@ -36,9 +37,8 @@ npx vitest run
 npx vitest run --coverage
 ```
 
-E2E tests cover the full dispatch and planning pipelines:
+E2E tests cover the dispatch and planning workflows:
 
-- `src/pipeline/e2e-dispatch.test.ts`
 - `src/pipeline/e2e-planning.test.ts`
 
 ### Live integration tests

@@ -12,6 +12,7 @@
       "cli_claude",
       "cli_gemini",
       "linear_issues",
+      "coding_sessions",
       "steer_agent",
       "capture_agent_output",
       "abort_agent",
@@ -26,6 +27,8 @@
       "container_read_file",
       "container_apply_patch",
       "container_status",
+      "container_snapshot",
+      "container_validate",
       "container_clone_repo",
       "container_search_code"
     ]
@@ -38,12 +41,12 @@
       "clientId": { "type": "string", "description": "Linear OAuth Client ID" },
       "clientSecret": { "type": "string", "description": "Linear OAuth Client Secret", "sensitive": true },
       "redirectUri": { "type": "string", "description": "Linear OAuth Redirect URI (optional, defaults to gateway URL)" },
+      "linearOAuthScopes": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1, "uniqueItems": true, "default": ["read", "write", "app:assignable"], "description": "Exact OAuth scope set requested for this profile. Add app:mentionable only to profiles that should appear in Linear @mention surfaces." },
       "accessToken": { "type": "string", "description": "Linear API access token for agent activities", "sensitive": true },
       "defaultAgentId": { "type": "string", "description": "OpenClaw agent ID to use for pipeline stages" },
-      "enableAudit": { "type": "boolean", "description": "Run auditor stage after implementation", "default": true },
       "codexBaseRepo": { "type": "string", "description": "Path to git repo for Codex worktrees", "default": "/home/claw/ai-workspace" },
-      "executionMode": { "type": "string", "enum": ["worktree", "container"], "description": "Worker isolation mode. 'worktree' (default): git worktree off a shared local clone. 'container': a per-session Docker container that clones the repo fresh (removes shared git state → safe for concurrent dispatches on the same repo).", "default": "worktree" },
       "workerImage": { "type": "string", "description": "Docker image for container execution mode (built from docker/worker.Dockerfile).", "default": "openclaw-linear-worker:latest" },
+      "containerEnvAllowlist": { "type": "array", "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" }, "uniqueItems": true, "description": "Required gateway environment variable names to pass by name into agent docker exec processes. Store values in the gateway service environment, never in plugin config." },
       "githubOwner": { "type": "string", "description": "Default GitHub organization for repo entries that omit an explicit github owner/repo identity." },
       "repositorySource": { "type": "string", "enum": ["local", "github-app"], "description": "Repository source for ticket containers. 'github-app' discovers installed repositories and clones/pulls them directly with short-lived App tokens; 'local' retains the legacy read-only host mirror.", "default": "local" },
       "repositoryCatalogCacheSec": { "type": "number", "description": "Seconds to cache the GitHub App installation repository list before refreshing it.", "default": 300 },
@@ -82,13 +85,14 @@
       "enableContainerTools": { "type": "boolean", "description": "Expose the per-ticket container_* sandbox tools to embedded agents. Enabled by default.", "default": true },
       "linearProgressThoughts": { "type": "boolean", "description": "Ask embedded agents for concise, user-visible progress commentary and project commentary that precedes tool work as Linear thought activities. This reports objectives/findings, not private chain-of-thought.", "default": true },
       "grillMode": { "type": "string", "enum": ["off", "on"], "description": "When 'on', a dispatch first runs a /grill-me interview in the Agent Session (one question at a time) to establish which repo(s) the work belongs in and clarify requirements, BEFORE spawning the worker. The chosen repo(s) + implementation brief are passed to the worker. Default 'off'.", "default": "off" },
-      "orchestrationMode": { "type": "string", "enum": ["single", "stateplan"], "description": "Dispatch pipeline. 'single' (default): the single-worker flow (worker → audit → rework). 'stateplan': the state-driven specialist pipeline — the ticket's Linear workflow state selects a phase plan (see statePlans). Todo/In Progress → Apex plans + routes implementers → they build → container-local Apex self-review → PR → configured review state; review state → container-local Warden + Apex gates → configured QA state or back to coding on failure; QA support is configurable. Terminal runs release the Linear delegate by default.", "default": "single" },
       "statePlans": {
         "type": "object",
-        "description": "Override the Linear-state → phase-plan map used when orchestrationMode='stateplan'. Keys are exact Linear state NAMES (case-insensitive); unmatched states fall back to built-in matchers by name/type. Each value is { phases, onSuccess, onFailure, clearDelegate }. A phase is either 'plan-implement', a bare role id, or { type: 'plan-implement'|'review'|'product', role?, gate? }. Review phases always execute in the ticket Docker container. onSuccess/onFailure accept a state name, candidate-name list, or { names, type }. clearDelegate defaults true and releases Issue.delegate after either terminal outcome.",
+        "description": "Override the Linear-state → phase-plan map. Keys are exact Linear state NAMES (case-insensitive); unmatched states fall back to built-in matchers by name/type. Each value is { title, remediationTitle?, phases, onSuccess, onFailure, clearDelegate }. title is the user-facing AgentSession lifecycle name; state keys remain routing identifiers. A phase is either 'plan-implement', a bare role id, or { type: 'plan-implement'|'review'|'product', role?, gate? }. Review phases always execute in the ticket Docker container. onSuccess/onFailure accept a state name, candidate-name list, or { names, type }. clearDelegate defaults true and releases Issue.delegate after either terminal outcome.",
         "additionalProperties": {
           "type": "object",
           "properties": {
+            "title": { "type": "string", "description": "User-facing stage title used in AgentSession start/completion activities, for example 'implementation' or 'code review'." },
+            "remediationTitle": { "type": "string", "description": "Optional title used when this plan handles findings returned from code review, for example 'code review remediation'." },
             "phases": { "type": "array", "items": { "type": ["string", "object"] } },
             "onSuccess": { "type": ["string", "array", "object", "null"] },
             "onFailure": { "type": ["string", "array", "object", "null"] },
@@ -96,7 +100,7 @@
           }
         }
       },
-      "skillsDir": { "type": "string", "description": "Directory holding the deployed role SKILL.md files (one subdir per role id). Used to inline specialist guidance into codex-backed roles, which have no native OpenClaw skill system. Default: ~/.openclaw/workspace-coding/skills/littledata." },
+      "skillsDir": { "type": "string", "description": "Directory holding deployed role SKILL.md files (one subdir per skill name). Used to inline specialist guidance into direct Codex roles and as a fallback for embedded runs. Defaults to the active profile workspace skills directory, then ~/.openclaw/workspace-coding/skills/tonone." },
       "roleModels": {
         "type": "object",
         "description": "Per-role model override for the specialist orchestrator (keys: apex, spine, prism, flux, forge, warden, proof, helm, lumen). Values are provider/model strings. Applies to codex-backed roles (passed to codex exec --model); embedded roles use agents.defaults.model unless a matching agents.list entry sets one.",
@@ -118,6 +122,7 @@
           "high": { "type": "string" }
         }
       },
+      "tierAssessmentCacheMs": { "type": "number", "minimum": 0, "description": "In-process cache lifetime for an unchanged ticket complexity assessment. Set 0 to disable.", "default": 21600000 },
       "branchTemplate": { "type": "string", "description": "Template for the dispatch git branch name. Placeholders: {identifier}, {slug} (Title-Case issue title), {title}. Default: codex/{identifier}", "default": "codex/{identifier}" },
       "repoSelectionMode": { "type": "string", "enum": ["off", "ambiguous", "always"], "description": "When to interactively ask the user which repo(s) to work on: off (never), ambiguous (only when no repo is specified and multiple are configured), always. Default: off.", "default": "off" },
       "codexBin": { "type": "string", "description": "Path to the Codex CLI binary used by codex_run diagnostics and tools" },
@@ -165,6 +170,16 @@
         }
       },
       "dispatchStatePath": { "type": "string", "description": "Path to dispatch state JSON file (default: ~/.openclaw/linear-dispatch-state.json)" },
+      "codingSessionManagement": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Allow a mentionable LilAgent profile to create bounded LilCoder delegation sessions through a durable cross-profile handoff.",
+        "properties": {
+          "enabled": { "type": "boolean", "default": false },
+          "owner": { "type": "string", "description": "Logical delegateRouting owner for LilCoder.", "default": "delivery" },
+          "handoffPath": { "type": "string", "description": "Shared handoff mailbox path. Both LilAgent and LilCoder profiles must use the same value; default ~/.openclaw/linear-coding-session-handoffs.json." }
+        }
+      },
       "planningStatePath": { "type": "string", "description": "Path to planning state JSON file (default: ~/.openclaw/linear-planning-state.json)" },
       "notifications": {
         "type": "object",
@@ -200,8 +215,8 @@
           "richFormat": { "type": "boolean", "description": "Send rich embeds (Discord) and HTML (Telegram) instead of plain text", "default": false }
         }
       },
-      "promptsPath": { "type": "string", "description": "Override path for prompts.yaml (default: ships with plugin)" },
-      "maxReworkAttempts": { "type": "number", "description": "Max audit failures before escalation", "default": 2 },
+      "promptsPath": { "type": "string", "description": "Override path for project-planner prompts.yaml (default: ships with plugin)" },
+      "maxReworkAttempts": { "type": "number", "description": "Maximum bounded implementation or review remediation attempts before escalation", "default": 2 },
       "inactivitySec": { "type": "number", "description": "Kill sessions with no I/O for this many seconds (default: 120)", "default": 120 },
       "maxTotalSec": { "type": "number", "description": "Max total runtime for agent sessions in seconds (default: 7200)", "default": 7200 },
       "toolTimeoutSec": { "type": "number", "description": "Max runtime for a single code_run CLI invocation in seconds (default: 600)", "default": 600 },
@@ -214,21 +229,25 @@
       "tononeRepo": { "type": "string", "description": "Git URL of the tonone agent stack fetched at provisioning.", "default": "https://github.com/tonone-ai/tonone.git" },
       "tononeRef": { "type": "string", "description": "Branch, tag, or commit SHA of the tonone repo to install (pin for reproducibility).", "default": "main" },
       "tononeCacheDir": { "type": "string", "description": "Cache directory for the tonone checkout (default: ~/.openclaw/tonone-cache)." },
-      "skillsInstallDir": { "type": "string", "description": "Where provisioned tonone skills are installed (default: <workspace-coding>/skills/tonone)." },
+      "skillsInstallDir": { "type": "string", "description": "Where provisioned Tonone skills are installed (default: <active profile workspace>/skills/tonone)." },
       "provisionAgents": { "type": "array", "items": { "type": "string" }, "description": "Which roster agent ids to provision (default: the full built-in roster). e.g. [\"apex\",\"spine\",\"warden\",\"proof\"]." },
-      "agentOverrides": { "type": "object", "description": "Per-agent roster patches keyed by agent id (skills, subagents, label, summary).", "additionalProperties": { "type": "object" } },
+      "agentOverrides": { "type": "object", "description": "Per-agent roster patches keyed by agent id (skills, externalSkills, subagents, label, summary).", "additionalProperties": { "type": "object" } },
       "autoRegisterAgents": { "type": "boolean", "description": "Register provisioned agents in agents.list during provisioning.", "default": true },
       "codingLeadAgentId": { "type": "string", "description": "Agent id that leads the coding phase and delegates to implementer subagents.", "default": "apex" },
       "planApprovalGate": { "type": "boolean", "description": "Pause after Apex plans and require user approval before implementing.", "default": true },
       "agentPlans": { "type": "boolean", "description": "Publish the native Linear agent-session plan checklist (pipeline phases with Apex assignments nested under Implement), updated live as phases run.", "default": true },
+      "qaInstructions": { "type": "boolean", "description": "Before a successful implementation moves to Code Review, have LilCoder generate categorized unchecked QA checklists from committed evidence, append them to the issue description, and verify the write.", "default": true },
       "moveTicketOnFinish": { "type": "boolean", "description": "When a stateplan run reaches a terminal outcome, move the ticket to the plan's next defined state (onSuccess / onFailure). Set false to leave the ticket in place (e.g. when a human drives the column changes).", "default": true },
+      "pullRequestSyncTimeoutMs": { "type": "number", "minimum": 0, "description": "Maximum time to wait for each newly opened GitHub PR to appear as a Linear issue attachment before allowing the success-state transition.", "default": 45000 },
+      "pullRequestSyncPollMs": { "type": "number", "minimum": 0, "description": "Polling interval while waiting for newly opened PRs to appear on the Linear issue.", "default": 750 },
+      "pullRequestSettleMs": { "type": "number", "minimum": 0, "description": "Time all new PR attachments must remain visible before the orchestrator applies its success-state transition. This lets Linear's asynchronous GitHub automation finish first.", "default": 5000 },
       "unassignSelfOnFinish": { "type": "boolean", "description": "When a stateplan run reaches a terminal outcome, release (unassign) the app from Issue.delegate. Set false to keep the agent delegated across the transition so the next state's own webhook re-triggers it — letting one agent carry a ticket end-to-end through every stage without a human re-delegating each step. Overrides per-state clearDelegate.", "default": true },
       "reasoningLevel": { "type": "string", "enum": ["off", "on", "stream"], "description": "How the agent's reasoning summaries are surfaced to Linear. \"stream\" (default) shows live thinking as thought activities; \"off\" hides it.", "default": "stream" },
       "webhookSigningSecret": { "type": "string", "description": "Linear webhook signing secret used to verify the Linear-Signature HMAC on incoming webhooks (the endpoint is publicly reachable). Comma-separate multiple secrets for rotation. Also readable from the LINEAR_WEBHOOK_SIGNING_SECRET env var. When unset, webhooks are accepted unverified (logged as a warning)." },
       "coding": { "type": "object", "additionalProperties": true, "description": "Coding capability (delegation/assignment -> specialist pipeline). Set enabled:false on a conversational-only profile.", "properties": { "enabled": { "type": "boolean", "description": "Whether this profile runs the coding pipeline. Default true.", "default": true } } },
-      "conversational": { "type": "object", "additionalProperties": true, "description": "Conversational capability (@mention -> agent-session reply). Set enabled:false on a coding-only profile.", "properties": { "enabled": { "type": "boolean", "description": "Whether this profile replies to @mentions. Default true.", "default": true }, "agentId": { "type": "string", "description": "Agent id that answers mentions (defaults to the plugin default agent)." }, "commentReply": { "type": "boolean", "description": "Also mirror the final answer to an inline issue comment, not just the session response. Default true.", "default": true } } },
-      "triage": { "type": "object", "additionalProperties": true, "description": "Triage capability (delegation -> evidence-backed ticket investigation).", "properties": { "enabled": { "type": "boolean", "description": "Whether this profile handles delegated tickets with the triage agent. Default false.", "default": false }, "agentId": { "type": "string", "description": "Agent id that handles triage delegations.", "default": "sift" } } },
-      "delegateRouting": { "type": "object", "additionalProperties": false, "description": "Idempotent state-based delegation between configured Linear agent app users. Only issues currently delegated to this profile are rerouted.", "properties": { "enabled": { "type": "boolean", "default": false }, "selfOwner": { "type": "string", "description": "Logical owner represented by this OpenClaw profile, for example triage or delivery." }, "owners": { "type": "object", "description": "Logical owner to Linear app-user id.", "additionalProperties": { "type": "string" } }, "stateOwners": { "type": "object", "description": "Linear state name to logical owner. State matching is case-insensitive.", "additionalProperties": { "type": "string" } } }, "required": ["selfOwner", "owners", "stateOwners"] },
+      "conversational": { "type": "object", "additionalProperties": true, "description": "Conversational capability (@mention -> AgentSession reply) with an optional company/development responsibility boundary.", "properties": { "enabled": { "type": "boolean", "description": "Whether this profile replies to @mentions. Default true.", "default": true }, "agentId": { "type": "string", "description": "Agent id that answers mentions (defaults to the plugin default agent)." }, "role": { "type": "string", "enum": ["company", "development"], "description": "Responsibility owned by this profile. Cross-boundary direct mentions are redirected to the configured peer app before an agent runs." }, "redirectOwners": { "type": "object", "additionalProperties": false, "description": "Map responsibility roles to logical delegateRouting owner names.", "properties": { "company": { "type": "string" }, "development": { "type": "string" } } }, "handoffPath": { "type": "string", "description": "Shared owner-only mailbox used to carry one prompt while delegation creates the peer app's native AgentSession." }, "systemPromptPath": { "type": "string", "description": "Markdown system prompt for this conversational role. The shipped LilAgent/LilCoder prompt is used when omitted." }, "extraToolsDeny": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true, "description": "Additional tool names denied during conversational turns. Use this to keep LilCoder's development Q&A read-only." }, "allowHostRuntime": { "type": "boolean", "description": "Allow the trusted conversational agent to use host runtime tools such as shell execution. Direct file-edit tools remain denied. Default false.", "default": false }, "commentReply": { "type": "boolean", "description": "Also mirror the final answer to an inline issue comment, not just the session response. Default false because the response activity already creates the threaded reply.", "default": false } } },
+      "triage": { "type": "object", "additionalProperties": true, "description": "Triage capability (delegation -> evidence-backed ticket investigation).", "properties": { "enabled": { "type": "boolean", "description": "Whether this profile handles delegated tickets with the triage agent. Default false.", "default": false }, "agentId": { "type": "string", "description": "Agent id that handles triage delegations.", "default": "sift" }, "contextSettleMs": { "type": "number", "minimum": 0, "maximum": 60000, "description": "Milliseconds to wait before Sift's first intake read so Linear Asks customer requests and attachments can settle.", "default": 5000 }, "mirrorToSyncedSlackThread": { "type": "boolean", "description": "Also publish successful Sift investigations through Linear's existing synced Slack thread.", "default": false }, "clearDelegateOnFinish": { "type": "boolean", "description": "Release LilAgent from Issue.delegate after a successful Sift investigation.", "default": true } } },
+      "delegateRouting": { "type": "object", "additionalProperties": false, "description": "Idempotent state-based delegation between configured Linear agent app users, with opt-in self-delegation for un-delegated issues.", "properties": { "enabled": { "type": "boolean", "default": false }, "selfOwner": { "type": "string", "description": "Logical owner represented by this OpenClaw profile, for example triage, delivery, or review." }, "owners": { "type": "object", "description": "Logical owner to Linear app-user id.", "additionalProperties": { "type": "string" } }, "stateOwners": { "type": "object", "description": "Linear state name to logical owner. State matching is case-insensitive.", "additionalProperties": { "type": "string" } }, "selfDelegateStates": { "type": "array", "items": { "type": "string" }, "description": "States in which this profile may claim an issue with no delegate when stateOwners maps the state to selfOwner. Matching is case-insensitive." } }, "required": ["selfOwner", "owners", "stateOwners"] },
       "orchestratorPublishesReviews": { "type": "boolean", "description": "Force the orchestrator to publish the review bundle even when reviewers self-publish (embedded path).", "default": false }
     }
   }

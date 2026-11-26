@@ -23,6 +23,10 @@ vi.mock("./linear-issues-tool.js", () => ({
   createLinearIssuesTool: vi.fn(() => ({ name: "linear_issues", execute: vi.fn() })),
 }));
 
+vi.mock("./coding-sessions-tool.js", () => ({
+  createCodingSessionsTool: vi.fn(() => ({ name: "coding_sessions", execute: vi.fn() })),
+}));
+
 vi.mock("./steering-tools.js", () => ({
   createSteeringTools: vi.fn(() => [
     { name: "steer_agent", execute: vi.fn() },
@@ -38,6 +42,8 @@ vi.mock("./container-tools.js", () => ({
     { name: "container_read_file", execute: vi.fn() },
     { name: "container_apply_patch", execute: vi.fn() },
     { name: "container_status", execute: vi.fn() },
+    { name: "container_snapshot", execute: vi.fn() },
+    { name: "container_validate", execute: vi.fn() },
     { name: "container_clone_repo", execute: vi.fn() },
     { name: "container_search_code", execute: vi.fn() },
   ]),
@@ -68,7 +74,7 @@ describe("createLinearTools", () => {
     const api = makeApi();
     const tools = createLinearTools(api, {});
 
-    expect(tools).toHaveLength(14);
+    expect(tools).toHaveLength(17);
     const names = tools.map((t: any) => t.name);
     expect(names).toContain("cli_codex");
     expect(names).toContain("cli_claude");
@@ -76,11 +82,14 @@ describe("createLinearTools", () => {
     expect(names).not.toContain("spawn_agent");
     expect(names).not.toContain("ask_agent");
     expect(names).toContain("linear_issues");
+    expect(names).toContain("coding_sessions");
     expect(names).toContain("steer_agent");
     expect(names).toContain("capture_agent_output");
     expect(names).toContain("abort_agent");
     expect(names).toContain("container_exec");
     expect(names).toContain("container_search_code");
+    expect(names).toContain("container_snapshot");
+    expect(names).toContain("container_validate");
   });
 
   it("handles CLI tools creation failure gracefully", () => {
@@ -91,7 +100,7 @@ describe("createLinearTools", () => {
     const api = makeApi();
     const tools = createLinearTools(api, {});
 
-    expect(tools).toHaveLength(11);
+    expect(tools).toHaveLength(14);
     const names = tools.map((t: any) => t.name);
     expect(names).not.toContain("spawn_agent");
     expect(names).not.toContain("ask_agent");
@@ -110,7 +119,7 @@ describe("createLinearTools", () => {
     const api = makeApi();
     const tools = createLinearTools(api, {});
 
-    expect(tools).toHaveLength(13);
+    expect(tools).toHaveLength(16);
     const names = tools.map((t: any) => t.name);
     expect(names).toContain("cli_codex");
     expect(names).toContain("cli_claude");

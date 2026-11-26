@@ -33,33 +33,42 @@ describe("SessionPlan", () => {
     ]);
   });
 
-  it("renders Apex orchestration as formulate → wait → review", () => {
+  it("hides Apex's checklist until the model plan exists, then renders specialists → review", () => {
     const plan = new SessionPlan({ linearApi: makeApi(), agentSessionId: "s1", enabled: true });
     plan.initPhases(["Implement", "Code review"]);
     plan.configureApexOrchestration(0);
-    expect(plan.toSteps()).toEqual([
-      { content: "Formulate plan", status: "inProgress" },
-      {
-        content: "Apex reviews specialist work and validates the combined change",
-        status: "pending",
-      },
-      { content: "Code review", status: "pending" },
-    ]);
+    expect(plan.toSteps()).toEqual([]);
     plan.setAssignments(0, [{
       key: "spine",
       label: "Spine",
       task: "Refactor authentication",
       steps: ["remove legacy routes"],
     }]);
-    expect(plan.toSteps()[0]).toEqual({ content: "Formulate plan", status: "completed" });
-    expect(plan.toSteps()[1]).toEqual({
-      content: "Wait for Spine — Refactor authentication",
+    expect(plan.toSteps()[0]).toEqual({
+      content: "Spine — Refactor authentication",
       status: "pending",
     });
     plan.setAssignmentStatus("spine", "completed");
-    expect(plan.toSteps()[3]).toEqual({
-      content: "Apex reviews specialist work and validates the combined change",
+    expect(plan.toSteps()[1]).toEqual({
+      content: "Apex — Review specialist work and validate the combined change",
       status: "inProgress",
+    });
+  });
+
+  it("does not repeat a specialist label already present in the model task", () => {
+    const plan = new SessionPlan({ linearApi: makeApi(), agentSessionId: "s1", enabled: true });
+    plan.initPhases(["Implement"]);
+    plan.configureApexOrchestration(0);
+    plan.setAssignments(0, [{
+      key: "spine",
+      label: "Spine",
+      task: "Spine - Reorganize application entrypoints",
+      steps: ["move entrypoints", "update references"],
+    }]);
+
+    expect(plan.toSteps()[0]).toEqual({
+      content: "Spine — Reorganize application entrypoints",
+      status: "pending",
     });
   });
 
@@ -98,14 +107,13 @@ describe("SessionPlan", () => {
     for (const row of plan.toSteps().slice(1)) expect(row.status).toBe("completed");
   });
 
-  it("shows only a placeholder while preparing, then reveals the tree", () => {
-    const plan = new SessionPlan({ linearApi: makeApi(), agentSessionId: "s1", enabled: true });
+  it("flushes nothing while Apex is still formulating the plan", async () => {
+    const api = makeApi();
+    const plan = new SessionPlan({ linearApi: api, agentSessionId: "s1", enabled: true });
     plan.initPhases(["Implement"]);
-    plan.setAssignments(0, [{ key: "spine", label: "Spine", steps: ["x"] }]);
-    plan.setPreparing("🧭 Apex is preparing the plan…");
-    expect(plan.toSteps()).toEqual([{ content: "🧭 Apex is preparing the plan…", status: "inProgress" }]);
-    plan.clearPreparing();
-    expect(plan.toSteps().length).toBe(3);
+    plan.configureApexOrchestration(0);
+    await plan.flush();
+    expect(api.updateSession).not.toHaveBeenCalled();
   });
 
   it("transitions phase status independently of assignments", () => {
@@ -200,7 +208,7 @@ describe("session plan registry", () => {
       steps: ["update chart"],
     });
     expect(plan.toSteps()).toContainEqual({
-      content: "Wait for Forge — Apply infrastructure changes",
+      content: "Forge — Apply infrastructure changes",
       status: "pending",
     });
   });

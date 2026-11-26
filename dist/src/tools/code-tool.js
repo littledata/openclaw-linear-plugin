@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { accessSync, constants, readFileSync } from "node:fs";
+import { delimiter, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { jsonResult } from "openclaw/plugin-sdk/core";
 import { getCurrentSession, getActiveSessionByAgentId } from "../pipeline/active-session.js";
@@ -40,6 +40,27 @@ const BACKENDS = {
         configKeyBaseRepo: "geminiBaseRepo",
     },
 };
+/**
+ * Test whether a command can be executed from the gateway's current PATH.
+ * Missing optional CLIs must not be advertised to every agent because their
+ * schemas consume context and any attempted call can only fail.
+ *
+ * @param command - executable name used by the backend runner
+ * @param pathValue - PATH to inspect; injectable for deterministic tests
+ * @returns true when an executable candidate is present
+ */
+export function isCommandAvailable(command, pathValue = process.env.PATH ?? "") {
+    for (const directory of pathValue.split(delimiter).filter(Boolean)) {
+        try {
+            accessSync(join(directory, command), constants.X_OK);
+            return true;
+        }
+        catch {
+            // Continue through PATH. Optional backends are expected to be absent.
+        }
+    }
+    return false;
+}
 /**
  * Load coding tool config from the plugin's coding-tools.json file.
  * Falls back to empty config if the file doesn't exist or is invalid.
@@ -140,7 +161,7 @@ function injectSessionInfo(params, ctx) {
     }
 }
 /**
- * Create the three coding CLI tools: cli_codex, cli_claude, cli_gemini.
+ * Create tools only for coding CLIs installed on the gateway.
  *
  * Each tool directly invokes its backend CLI. The tool name shown in Linear
  * reflects which CLI is running (e.g. "Running cli_codex").
@@ -150,7 +171,12 @@ export function createCodeTools(api, rawCtx) {
     const pluginConfig = api.pluginConfig;
     const codingConfig = loadCodingConfig();
     const tools = [];
+    const skipped = [];
     for (const [backendId, backend] of Object.entries(BACKENDS)) {
+        if (!isCommandAvailable(backendId)) {
+            skipped.push(backend.toolName);
+            continue;
+        }
         const tool = {
             name: backend.toolName,
             label: backend.label,
@@ -238,8 +264,14 @@ export function createCodeTools(api, rawCtx) {
         };
         tools.push(tool);
     }
-    const defaultBackend = resolveCodingBackend(codingConfig, ctx.agentId);
-    api.logger.info(`cli tools registered: ${tools.map(t => t.name).join(", ")} (agent default: ${BACKENDS[defaultBackend].toolName})`);
+    const configuredDefault = resolveCodingBackend(codingConfig, ctx.agentId);
+    const registeredNames = tools.map((tool) => tool.name);
+    const configuredTool = BACKENDS[configuredDefault].toolName;
+    const effectiveDefault = registeredNames.includes(configuredTool)
+        ? configuredTool
+        : registeredNames[0] ?? "none";
+    api.logger.info(`cli tools registered: ${registeredNames.join(", ") || "none"} ` +
+        `(agent default: ${effectiveDefault}; unavailable omitted: ${skipped.join(", ") || "none"})`);
     return tools;
 }
 // Keep backward-compat export for tests that reference the old name

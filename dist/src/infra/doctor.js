@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import { resolveLinearToken, LinearAgentApi, AUTH_PROFILES_PATH, LINEAR_GRAPHQL_URL } from "../api/linear-api.js";
 import { readDispatchState, listActiveDispatches, listStaleDispatches, pruneCompleted } from "../pipeline/dispatch-state.js";
-import { loadPrompts, clearPromptCache } from "../pipeline/pipeline.js";
+import { loadPlannerPrompts } from "../pipeline/prompt-config.js";
 import { listWorktrees } from "./codex-worktree.js";
 import { loadCodingConfig, resolveCodingBackend } from "../tools/code-tool.js";
 import { getWebhookStatus, provisionWebhook, REQUIRED_RESOURCE_TYPES } from "./webhook-provision.js";
@@ -501,15 +501,14 @@ export async function checkFilesAndDirs(pluginConfig, fix = false) {
     }
     // Prompts
     try {
-        clearPromptCache();
-        const loaded = loadPrompts(pluginConfig);
+        const loaded = loadPlannerPrompts(pluginConfig);
         const errors = [];
         const sections = [
-            ["worker.system", loaded.worker?.system],
-            ["worker.task", loaded.worker?.task],
-            ["audit.system", loaded.audit?.system],
-            ["audit.task", loaded.audit?.task],
-            ["rework.addendum", loaded.rework?.addendum],
+            ["planner.system", loaded.system],
+            ["planner.interview", loaded.interview],
+            ["planner.audit_prompt", loaded.audit_prompt],
+            ["planner.welcome", loaded.welcome],
+            ["planner.review", loaded.review],
         ];
         let sectionCount = 0;
         for (const [name, value] of sections) {
@@ -518,23 +517,8 @@ export async function checkFilesAndDirs(pluginConfig, fix = false) {
             else
                 errors.push(`Missing ${name}`);
         }
-        const requiredVars = ["{{identifier}}", "{{title}}", "{{description}}", "{{worktreePath}}"];
-        let varCount = 0;
-        for (const v of requiredVars) {
-            const inWorker = loaded.worker?.task?.includes(v);
-            const inAudit = loaded.audit?.task?.includes(v);
-            if (inWorker && inAudit) {
-                varCount++;
-            }
-            else {
-                if (!inWorker)
-                    errors.push(`worker.task missing ${v}`);
-                if (!inAudit)
-                    errors.push(`audit.task missing ${v}`);
-            }
-        }
         if (errors.length === 0) {
-            checks.push(pass(`Prompts valid (${sectionCount}/5 sections, ${varCount}/4 variables)`));
+            checks.push(pass(`Planner prompts valid (${sectionCount}/5 sections)`));
         }
         else {
             checks.push(fail(`Prompt issues: ${errors.join("; ")}`, undefined, "Run: openclaw openclaw-linear prompts validate for details"));

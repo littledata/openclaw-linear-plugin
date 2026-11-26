@@ -9,6 +9,7 @@ import {
   completeDispatch,
   updateDispatchStatus,
   updateDispatchProgress,
+  updateDispatchBranch,
   getActiveDispatch,
   listActiveDispatches,
   listStaleDispatches,
@@ -466,6 +467,37 @@ describe("updateDispatchProgress", () => {
     expect(resumed?.pausedAt).toBeUndefined();
     expect(resumed?.stuckReason).toBeUndefined();
     expect(resumed?.phaseIndex).toBe(1);
+  });
+});
+
+describe("updateDispatchBranch", () => {
+  it("updates the active branch, worktree metadata, and owning session together", async () => {
+    const p = tmpStatePath();
+    await registerDispatch("BRANCH-1", makeDispatch({
+      issueIdentifier: "BRANCH-1",
+      status: "paused",
+      agentSessionId: "old-session",
+      worktrees: [
+        { repoName: "api", path: "/tmp/api", branch: "BRANCH-1/old" },
+        { repoName: "web", path: "/tmp/web", branch: "BRANCH-1/old" },
+      ],
+    }), p);
+
+    const updated = await updateDispatchBranch(
+      "BRANCH-1",
+      "BRANCH-1/new",
+      "maintenance-session",
+      p,
+    );
+
+    expect(updated).toMatchObject({
+      branch: "BRANCH-1/new",
+      agentSessionId: "maintenance-session",
+    });
+    expect(updated?.worktrees?.map((worktree) => worktree.branch)).toEqual([
+      "BRANCH-1/new",
+      "BRANCH-1/new",
+    ]);
   });
 });
 

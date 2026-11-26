@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { TIER_MODELS, resolveTierModels, assessTier, type IssueContext } from "./tier-assess.js";
+import {
+  TIER_MODELS,
+  resolveTierModels,
+  assessTier,
+  clearTierAssessmentCache,
+  type IssueContext,
+} from "./tier-assess.js";
 
 // ---------------------------------------------------------------------------
 // Mock runAgent
@@ -54,6 +60,7 @@ describe("TIER_MODELS", () => {
 describe("assessTier", () => {
   beforeEach(() => {
     mockRunAgent.mockReset();
+    clearTierAssessmentCache();
   });
 
   it("returns parsed tier from agent response", async () => {
@@ -260,6 +267,37 @@ describe("assessTier", () => {
 
     const callArgs = mockRunAgent.mock.calls[0][0];
     expect(callArgs.timeoutMs).toBe(30_000);
+  });
+
+  it("reuses an unchanged issue assessment instead of starting another agent turn", async () => {
+    mockRunAgent.mockResolvedValue({
+      success: true,
+      output: '{"tier":"medium","reasoning":"Normal"}',
+    });
+    const api = makeApi({ defaultAgentId: "mal" });
+    const issue = makeIssue();
+
+    const first = await assessTier(api, issue);
+    const second = await assessTier(api, issue);
+
+    expect(second).toEqual(first);
+    expect(mockRunAgent).toHaveBeenCalledTimes(1);
+    expect(api.logger.info).toHaveBeenCalledWith(
+      expect.stringContaining("Tier assessment cache hit"),
+    );
+  });
+
+  it("invalidates the cache when ticket context changes", async () => {
+    mockRunAgent.mockResolvedValue({
+      success: true,
+      output: '{"tier":"medium","reasoning":"Normal"}',
+    });
+    const api = makeApi({ defaultAgentId: "mal" });
+
+    await assessTier(api, makeIssue({ commentCount: 2 }));
+    await assessTier(api, makeIssue({ commentCount: 3 }));
+
+    expect(mockRunAgent).toHaveBeenCalledTimes(2);
   });
 });
 

@@ -38,6 +38,7 @@ describe("roster shape", () => {
   it("apex is the coding lead delegating to implementers", () => {
     const apex = DEFAULT_ROSTER.find((a) => a.id === "apex")!;
     expect(apex.kind).toBe("plan-implement");
+    expect(apex.skills).toContain("grill-me");
     expect(apex.subagents).toContain("spine");
   });
 
@@ -45,7 +46,10 @@ describe("roster shape", () => {
     const sift = DEFAULT_ROSTER.find((a) => a.id === "sift")!;
     expect(sift.kind).toBe("triage");
     expect(sift.source).toBe("bundled");
-    expect(sift.skills).toEqual(["sift-triage"]);
+    expect(sift.skills).toEqual(["sift-triage", "lilagent-coding-sessions"]);
+    expect(sift.externalSkills).toEqual(["bug-report-investigation"]);
+    expect(sift.inheritAllSkills).toBe(true);
+    expect(sift.allowHostRuntime).toBe(true);
   });
 
   it("apex-reviewer is a distinct review agent with inline comments + approve", () => {

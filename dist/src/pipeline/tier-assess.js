@@ -21,6 +21,22 @@ export function resolveTierModels(pluginConfig) {
         high: override.high ?? TIER_MODELS.high,
     };
 }
+const DEFAULT_CACHE_MS = 6 * 60 * 60_000;
+const assessmentCache = new Map();
+function assessmentCacheKey(issue, models) {
+    return JSON.stringify({
+        identifier: issue.identifier,
+        title: issue.title,
+        description: issue.description ?? "",
+        labels: [...(issue.labels ?? [])].sort(),
+        commentCount: issue.commentCount ?? null,
+        models,
+    });
+}
+/** Clear the in-process assessment cache (primarily for deterministic tests). */
+export function clearTierAssessmentCache() {
+    assessmentCache.clear();
+}
 // ---------------------------------------------------------------------------
 // Assessment
 // ---------------------------------------------------------------------------
@@ -52,6 +68,16 @@ export async function assessTier(api, issue, agentId) {
     ].filter(Boolean).join("\n");
     const message = `${ASSESS_PROMPT}\n\n${issueText}`;
     const tierModels = resolveTierModels(api.pluginConfig);
+    const pluginConfig = api.pluginConfig;
+    const cacheMs = typeof pluginConfig?.tierAssessmentCacheMs === "number"
+        ? Math.max(0, pluginConfig.tierAssessmentCacheMs)
+        : DEFAULT_CACHE_MS;
+    const cacheKey = assessmentCacheKey(issue, tierModels);
+    const cached = assessmentCache.get(cacheKey);
+    if (cacheMs > 0 && cached && cached.expiresAt > Date.now()) {
+        api.logger.info(`Tier assessment cache hit for ${issue.identifier}: ${cached.assessment.tier}`);
+        return cached.assessment;
+    }
     try {
         const { runAgent } = await import("../agent/agent.js");
         const result = await runAgent({
@@ -68,6 +94,12 @@ export async function assessTier(api, issue, agentId) {
         if (result.output) {
             const parsed = parseAssessment(result.output, tierModels);
             if (parsed) {
+                if (cacheMs > 0) {
+                    assessmentCache.set(cacheKey, {
+                        assessment: parsed,
+                        expiresAt: Date.now() + cacheMs,
+                    });
+                }
                 api.logger.info(`Tier assessment for ${issue.identifier}: ${parsed.tier} — ${parsed.reasoning} (agent success=${result.success})`);
                 return parsed;
             }

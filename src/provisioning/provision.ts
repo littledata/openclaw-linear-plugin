@@ -9,10 +9,13 @@
  */
 
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { resolveRoster, tononeAgentsForRoster, type RosterAgent } from "./agent-roster.js";
 import { fetchTononeSource } from "./tonone-source.js";
 import { installSkills, defaultSkillsInstallDir } from "./install-skills.js";
 import { ensureAgentsRegistered } from "./register-agents.js";
+import { applyCodingWorkspaceProfile } from "./workspace-profile.js";
 
 export interface ProvisionResult {
   sha: string;
@@ -23,6 +26,8 @@ export interface ProvisionResult {
   created: string[];
   updated: string[];
   skipped: string[];
+  workspaceRoots: string[];
+  removedWorkspaceFiles: string[];
 }
 
 /**
@@ -52,13 +57,25 @@ export async function provisionTononeAgents(
     })
     : { dir: "", sha: "bundled", ref: "bundled" };
 
-  const installDir = (pluginConfig?.skillsInstallDir as string) || defaultSkillsInstallDir();
+  const currentConfig = (api as any).runtime?.config?.current?.() as
+    | { agents?: { defaults?: { workspace?: string } } }
+    | undefined;
+  const workspace = currentConfig?.agents?.defaults?.workspace
+    ?? join(homedir(), ".openclaw", "workspace-coding");
+  const installDir = (pluginConfig?.skillsInstallDir as string)
+    || defaultSkillsInstallDir(workspace);
   const install = installSkills(source.dir, roster, installDir, api.logger);
 
   const registration =
     pluginConfig?.autoRegisterAgents === false
       ? { created: [], updated: [], skipped: roster.map((a) => a.id) }
       : await ensureAgentsRegistered(api, roster, { overwrite: options.overwrite });
+
+  const profile = applyCodingWorkspaceProfile(workspace, roster.map((agent) => agent.id));
+  api.logger.info(
+    `[provision] lean coding workspace applied to ${profile.roots.length} root(s); ` +
+    `removed ${profile.removed.length} generic bootstrap file(s)`,
+  );
 
   return {
     sha: source.sha,
@@ -69,5 +86,7 @@ export async function provisionTononeAgents(
     created: registration.created,
     updated: registration.updated,
     skipped: registration.skipped,
+    workspaceRoots: profile.roots,
+    removedWorkspaceFiles: profile.removed,
   };
 }

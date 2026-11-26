@@ -36,6 +36,14 @@ export interface SubagentActivityBinding {
   dedicatedSession?: boolean;
 }
 
+export interface SubagentActivityRelayOptions {
+  /** Observe de-duplicated visible prose before it is emitted to Linear. */
+  onAssistantText?: (
+    binding: SubagentActivityBinding,
+    text: string,
+  ) => Promise<void> | void;
+}
+
 interface ToolHookContext {
   sessionKey?: string;
   sessionId?: string;
@@ -145,11 +153,13 @@ export class SubagentActivityRelay {
    * @param linearApi - Linear activity API
    * @param logger - best-effort diagnostic logger
    * @param state - shared runtime state; isolated by default for callers/tests
+   * @param options - optional visible-text observers
    */
   constructor(
     private readonly linearApi: SubagentActivityApi | null,
     private readonly logger?: { warn: (message: string) => void },
     state: SubagentActivityRelayState = createSubagentActivityRelayState(),
+    private readonly options: SubagentActivityRelayOptions = {},
   ) {
     this.bindings = state.bindings;
     this.pendingTools = state.pendingTools;
@@ -351,6 +361,11 @@ export class SubagentActivityRelay {
     if (seenAt && now - seenAt < MESSAGE_DEDUPE_MS) return;
     this.messageFingerprints.set(fingerprint, now);
     this.trimMessageFingerprints(now);
+    try {
+      await this.options.onAssistantText?.(binding, body);
+    } catch (error) {
+      this.logger?.warn(`[subagent-activity] assistant observer failed: ${error}`);
+    }
     await this.emit(binding.agentSessionId, {
       type: "thought",
       body: binding.dedicatedSession ? body : `${binding.agentLabel} — ${body}`,

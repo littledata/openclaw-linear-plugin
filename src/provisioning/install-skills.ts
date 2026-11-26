@@ -17,9 +17,17 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { RosterAgent } from "./agent-roster.js";
 
-/** Default install root: `<workspace-coding>/skills/tonone`. */
-export function defaultSkillsInstallDir(): string {
-  return join(homedir(), ".openclaw", "workspace-coding", "skills", "tonone");
+/**
+ * Resolve the default Tonone skill install root for an OpenClaw workspace.
+ * @param workspace - active profile workspace; falls back to the legacy coding workspace
+ * @returns `<workspace>/skills/tonone`
+ */
+export function defaultSkillsInstallDir(workspace?: string): string {
+  return join(
+    workspace ?? join(homedir(), ".openclaw", "workspace-coding"),
+    "skills",
+    "tonone",
+  );
 }
 
 /** Locate skills shipped inside this npm package in source and compiled layouts. */
@@ -145,14 +153,22 @@ export function installSkills(
     for (const skill of agent.skills) {
       if (seen.has(skill)) continue;
       seen.add(skill);
-      const srcSkillDir = agent.source === "bundled"
+      const primarySkillDir = agent.source === "bundled"
         ? join(bundledSkillsDir, skill)
         : join(sourceDir, "team", agent.tononeAgent, "skills", skill);
+      const sharedTononeSkillDir = join(sourceDir, "skills", skill);
+      // Tonone-backed agents may also bind package-owned workflow skills. This
+      // lets Apex receive `grill-me` without forking its upstream persona or
+      // copying the skill into the Tonone checkout.
+      const bundledFallbackDir = join(bundledSkillsDir, skill);
+      const srcSkillDir = [primarySkillDir, sharedTononeSkillDir, bundledFallbackDir]
+        .find((candidate) => existsSync(join(candidate, "SKILL.md")))
+        ?? bundledFallbackDir;
       const srcSkillMd = join(srcSkillDir, "SKILL.md");
       if (!existsSync(srcSkillMd)) {
         missing.push(skill);
         logger?.warn(
-          `[provision] skill not found in ${agent.source === "bundled" ? "bundle" : "source"}: ${agent.tononeAgent}/${skill}`,
+          `[provision] skill not found in source or bundle: ${agent.tononeAgent}/${skill}`,
         );
         continue;
       }

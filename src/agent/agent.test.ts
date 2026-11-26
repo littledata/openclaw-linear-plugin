@@ -38,6 +38,7 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 
 import {
+  abortRunsFor,
   formatToolActivityParameter,
   formatToolActivityResult,
   formatToolActivityTitle,
@@ -374,6 +375,79 @@ describe("runAgent retry wrapper", () => {
 });
 
 describe("embedded tool activity projection", () => {
+  it("retries once when OpenClaw runtime recovery interrupts an embedded run", async () => {
+    const api = createApi() as any;
+    const emitActivity = vi.fn().mockResolvedValue(undefined);
+    const runtimeAbort = Object.assign(new Error("agent run aborted"), {
+      name: "AbortError",
+    });
+    const runEmbeddedPiAgent = vi.fn()
+      .mockRejectedValueOnce(runtimeAbort)
+      .mockResolvedValueOnce({
+        payloads: [{ text: "REVIEW: pass" }],
+        meta: { durationMs: 10 },
+      });
+    api.runtime.agent = {
+      defaults: { provider: "openrouter", model: "test-model" },
+      session: { resolveStorePath: vi.fn().mockReturnValue("/tmp/apex/sessions/sessions.json") },
+      runEmbeddedPiAgent,
+    };
+
+    const result = await runAgent({
+      api,
+      agentId: "apex-reviewer",
+      sessionId: "linear-apex-reviewer-CORE-1-0",
+      issueIdentifier: "CORE-1",
+      message: "review",
+      readOnly: true,
+      streaming: { linearApi: { emitActivity } as any, agentSessionId: "linear-session" },
+    });
+
+    expect(result).toMatchObject({ success: true, output: "REVIEW: pass" });
+    expect(runEmbeddedPiAgent).toHaveBeenCalledTimes(2);
+    expect(emitActivity).toHaveBeenCalledWith(
+      "linear-session",
+      {
+        type: "error",
+        body: "Agent interrupted by OpenClaw runtime recovery. Retrying once...",
+      },
+    );
+  });
+
+  it("does not retry a user-requested stop", async () => {
+    const api = createApi() as any;
+    const runtimeAbort = Object.assign(new Error("agent run aborted"), {
+      name: "AbortError",
+    });
+    const runEmbeddedPiAgent = vi.fn().mockImplementation(async (opts: any) => {
+      expect(abortRunsFor("CORE-STOP")).toBe(1);
+      expect(opts.abortSignal.aborted).toBe(true);
+      throw runtimeAbort;
+    });
+    api.runtime.agent = {
+      defaults: { provider: "openrouter", model: "test-model" },
+      session: { resolveStorePath: vi.fn().mockReturnValue("/tmp/apex/sessions/sessions.json") },
+      runEmbeddedPiAgent,
+    };
+
+    const result = await runAgent({
+      api,
+      agentId: "apex-reviewer",
+      sessionId: "linear-apex-reviewer-CORE-STOP-0",
+      issueIdentifier: "CORE-STOP",
+      abortKey: "CORE-STOP",
+      message: "review",
+      readOnly: true,
+      streaming: {
+        linearApi: { emitActivity: vi.fn().mockResolvedValue(undefined) } as any,
+        agentSessionId: "linear-session",
+      },
+    });
+
+    expect(result).toEqual({ success: false, output: "Agent run was stopped." });
+    expect(runEmbeddedPiAgent).toHaveBeenCalledOnce();
+  });
+
   it("emits one ephemeral start and one completed action paired by toolCallId", async () => {
     const api = createApi() as any;
     const emitActivity = vi.fn().mockResolvedValue(undefined);
@@ -664,6 +738,12 @@ describe("embedded tool activity projection", () => {
 
     expect(formatToolActivityTitle("container_read_file")).toBe("Container Read File");
     expect(formatToolActivityTitle("fetch_pr-details-v2")).toBe("Fetch Pr Details V2");
+    expect(formatToolActivityTitle("Intercom.search Conversations")).toBe(
+      "[Intercom] Search Conversations",
+    );
+    expect(formatToolActivityTitle("intercom.list_companies")).toBe(
+      "[Intercom] List Companies",
+    );
     expect(formatToolActivityParameter("container_read_file", {
       path: "src/agent/agent.ts",
       repo: "openclaw-linear-plugin",

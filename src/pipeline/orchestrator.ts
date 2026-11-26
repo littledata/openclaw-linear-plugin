@@ -15,24 +15,28 @@
  * every phase succeeds, or moves to onFailure after a gated failure. Terminal
  * runs close the Agent Session and release Issue.delegate by default.
  *
- * This path is opt-in via config `orchestrationMode: "stateplan"`; the default
- * single-worker pipeline (spawnWorker) is untouched.
+ * Every actionable dispatch runs this state-driven pipeline in its ticket
+ * container. The current Linear workflow state selects the phase plan.
  */
 
+import { randomUUID } from "node:crypto";
+import { apexContextSessionId } from "./apex-context.js";
 import { runAgent, READ_ONLY_DENY, HOST_CODE_RUNNER_DENY } from "../agent/agent.js";
 import {
   execCodexInContainer,
   containerGitStatus,
+  containerBranchCommitMessages,
   checkoutPullRequestInContainer,
   openPrInContainer,
   publishPullRequestReviewInContainer,
+  resolveReviewerThreadsInContainer,
   repoWorkdir,
   WORK_ROOT,
   type ContainerGitStatus,
 } from "../infra/container-runner.js";
 import { readManifest, writeManifest, updateManifest, savePlan, saveWorkerOutput, appendLog } from "./artifacts.js";
 import { completeDispatch, updateDispatchProgress, type ActiveDispatch } from "./dispatch-state.js";
-import type { HookContext } from "./pipeline.js";
+import type { HookContext } from "./hook-context.js";
 import type { ActivityContent } from "../api/linear-api.js";
 import {
   ROLES,
@@ -48,12 +52,25 @@ import {
   type RoleKind,
   type ReviewVerdict,
 } from "./roles.js";
-import { resolveTargetState, phaseAgentId, phaseKind, type StatePlan, type PlanPhase, type PhaseKind } from "./state-plan.js";
+import {
+  resolveTargetState,
+  phaseAgentId,
+  phaseKind,
+  statePlanCompletionMessage,
+  type StatePlan,
+  type PlanPhase,
+  type PhaseKind,
+} from "./state-plan.js";
 import { buildWorkspacePrompt } from "./workspace-prompt.js";
+import {
+  inspectPullRequestMergeReadiness,
+  type PullRequestMergeReadiness,
+} from "../infra/github-pr-readiness.js";
 import {
   getPlanApproval,
   savePlanApproval,
   consumePlanApproval,
+  type PlanApprovalState,
 } from "./plan-approval-state.js";
 import { optionsSignal } from "./select-signal.js";
 import { isCancelled, clearCancel } from "./cancellation.js";
@@ -64,6 +81,17 @@ import {
   captureNativeSubagentGeneration,
   waitForNativeSubagentBatch,
 } from "./native-subagent-batch.js";
+import { buildImplementationWorkflowSystemPrompt } from "./implementation-contract.js";
+import { parseGitHubPullRequestUrl } from "./review-context.js";
+import {
+  appendQaInstructions,
+  normalizeQaInstructions,
+  removeQaInstructions,
+} from "./qa-instructions.js";
+import {
+  delegateRoutingConfig,
+  resolveDelegateOwnerForState,
+} from "./delegate-routing.js";
 
 /**
  * Deny list for the coding LEAD: host writes/exec/code-runners are blocked (all
@@ -88,6 +116,11 @@ function planApprovalEnabled(pluginConfig?: Record<string, unknown>): boolean {
 /** Whether to publish the native Linear agent-session plan checklist (default on). */
 function agentPlansEnabled(pluginConfig?: Record<string, unknown>): boolean {
   return pluginConfig?.agentPlans !== false;
+}
+
+/** Whether successful implementation must publish QA instructions before review. */
+function qaInstructionsEnabled(pluginConfig?: Record<string, unknown>): boolean {
+  return pluginConfig?.qaInstructions !== false;
 }
 
 /**
@@ -164,6 +197,15 @@ interface PhaseResult {
   review?: ReviewRecord;
   /** Tool/sandbox/auth failure; never publish as a code verdict. */
   infrastructureFailure?: boolean;
+  /** External checks are still running; pause in place rather than remediate. */
+  awaitingExternal?: boolean;
+  /** Newly opened PRs that must settle in Linear before a state transition. */
+  publicationUrls?: string[];
+}
+
+interface ReviewFailure {
+  label: string;
+  result: PhaseResult;
 }
 
 /** Optional continuation data when a stopped state plan resumes. */
@@ -221,10 +263,50 @@ function emit(ctx: HookContext, dispatch: ActiveDispatch, content: ActivityConte
   ctx.linearApi.emitActivity(dispatch.agentSessionId, content).catch(() => {});
 }
 
-/** Post a comment to the ticket (best-effort). */
-async function comment(ctx: HookContext, dispatch: ActiveDispatch, body: string): Promise<void> {
-  await ctx.linearApi.createComment(dispatch.issueId, body).catch((err) => {
-    ctx.api.logger.warn(`[orchestrator] comment failed for ${dispatch.issueIdentifier}: ${err}`);
+/**
+ * Describe the user-facing orchestration route without leaking backend/runtime
+ * implementation details such as `embedded` or `codex` into AgentSession UX.
+ * @param role - role beginning work
+ * @param phase - role phase selected by the state plan
+ * @param approval - current planning/remediation contract, when applicable
+ * @returns concise activity shown in Linear
+ */
+export function orchestrationStartMessage(
+  role: Pick<RoleDef, "id" | "label">,
+  phase: RoleKind,
+  approval?: Pick<PlanApprovalState, "kind" | "status">,
+): string {
+  if (phase === "plan") {
+    if (approval?.kind === "review-remediation") {
+      return `${role.label} is starting a code review remediation plan.`;
+    }
+    if (approval?.status === "pending" || approval?.status === "replan") {
+      return `${role.label} is revising the implementation plan.`;
+    }
+    return `${role.label} is starting an implementation plan.`;
+  }
+  if (phase === "implement") {
+    return `${role.label} is starting implementation.`;
+  }
+  if (phase === "review") {
+    if (role.id === "warden") return `${role.label} is starting security review.`;
+    if (role.id === "proof") return `${role.label} is starting QA review.`;
+    return `${role.label} is starting code review.`;
+  }
+  if (role.id === "lumen") return `${role.label} is starting measurement analysis.`;
+  return `${role.label} is starting product analysis.`;
+}
+
+/** Publish coding progress inside the AgentSession; never create issue comments. */
+async function sessionThought(ctx: HookContext, dispatch: ActiveDispatch, body: string): Promise<void> {
+  if (!dispatch.agentSessionId) {
+    ctx.api.logger.warn(
+      `[orchestrator] no AgentSession available for ${dispatch.issueIdentifier}; suppressed ticket output`,
+    );
+    return;
+  }
+  await ctx.linearApi.emitActivity(dispatch.agentSessionId, { type: "thought", body }).catch((err) => {
+    ctx.api.logger.warn(`[orchestrator] session thought failed for ${dispatch.issueIdentifier}: ${err}`);
   });
 }
 
@@ -274,6 +356,7 @@ async function runRole(
   phase: RoleKind,
   extra: string | undefined,
   issue: OrchIssue,
+  sessionId?: string,
 ): Promise<RoleRunResult> {
   // With harness steering enabled, every specialist runs through OpenClaw's
   // embedded Codex app-server turn and operates on the ticket container via
@@ -286,21 +369,33 @@ async function runRole(
       ? "codex"
       : resolveRoleBackend(role, ctx.pluginConfig);
   const system = buildRolePrompt(role, { identifier: dispatch.issueIdentifier, phase, backend, extra });
+  const runtimeConfig = (ctx.api as any).runtime?.config?.current?.() as
+    | { agents?: { defaults?: { workspace?: string } } }
+    | undefined;
+  const skillBody = loadSkillGuidance(
+    role,
+    ctx.pluginConfig,
+    runtimeConfig?.agents?.defaults?.workspace,
+  );
+  const roleSystem = skillBody
+    ? `${system}\n\n## Required specialist guidance (${role.skill})\n${skillBody}`
+    : system;
   const task = buildRoleTask(issue, dispatch, extra);
 
-  emit(ctx, dispatch, { type: "thought", body: `[${role.label}] starting ${phase} (${backend})` });
+  const approval = role.id === "apex" && phase === "plan"
+    ? getPlanApproval(dispatch.issueId)
+    : undefined;
+  emit(ctx, dispatch, {
+    type: "thought",
+    body: orchestrationStartMessage(role, phase, approval),
+  });
   ctx.api.logger.info(
     `[orchestrator] ${dispatch.issueIdentifier} role=${role.id} phase=${phase} backend=${backend}`,
   );
 
   if (backend === "codex") {
-    // codex has no OpenClaw skill system — inline the role's SKILL.md body so
-    // the specialist guidance actually reaches it (falls back to the persona
-    // line already in `system` when the skill file isn't deployed).
-    const skillBody = loadSkillGuidance(role, ctx.pluginConfig);
-    const codexSystem = skillBody
-      ? `${system}\n\n## Your specialist guidance (${role.skill})\n${skillBody}`
-      : system;
+    // Codex has no OpenClaw skill system, so roleSystem carries the inlined
+    // SKILL.md body (or the concise persona fallback when it is unavailable).
     if (!dispatch.containerName) {
       return { success: false, output: "No container provisioned for this dispatch — cannot run codex." };
     }
@@ -312,7 +407,7 @@ async function runRole(
     const r = await execCodexInContainer({
       containerName: dispatch.containerName,
       workdir,
-      prompt: `${codexSystem}\n\n${task}`,
+      prompt: `${roleSystem}\n\n${task}`,
       model: resolveRoleModel(role, ctx.pluginConfig) ?? (ctx.pluginConfig?.codexModel as string | undefined),
       effort: ctx.pluginConfig?.codexReasoningEffort as string | undefined,
       timeoutMs,
@@ -333,9 +428,11 @@ async function runRole(
   const r = await runAgent({
     api: ctx.api,
     agentId: role.id,
-    sessionId: `linear-${role.id}-${dispatch.issueIdentifier}-${dispatch.attempt}`,
+    sessionId: sessionId ?? `linear-${role.id}-${dispatch.issueIdentifier}-${dispatch.attempt}`,
     message: task,
-    extraSystemPrompt: system,
+    // Embedded OpenClaw normally exposes the native skill. Inline the same
+    // guidance as a deterministic fallback if profile discovery ever drifts.
+    extraSystemPrompt: roleSystem,
     readOnly: role.readOnly,
     // No role agent may touch the Linear issue — all ticket-lifecycle changes
     // are the orchestrator's job (deterministic, config-driven, on success only).
@@ -354,32 +451,25 @@ async function runRole(
 // ---------------------------------------------------------------------------
 
 /**
- * Parse Apex's routing JSON into implementer assignments. Falls back to a
- * single backend (Spine) assignment covering the whole issue when Apex's
- * output is unparseable or names no known implementer.
+ * Parse and validate Apex's routing JSON into implementer assignments.
+ * Invalid, incomplete, or generic output is rejected: callers must retry or
+ * stop instead of silently inventing a plan the model never produced.
  * @param output - Apex's raw output
- * @param issue - the issue (used for the fallback task)
- * @returns the validated assignments (always at least one)
+ * @param issue - the issue used to contextualize validation errors
+ * @returns the validated, concrete assignments
+ * @throws when the output is not a usable specialist plan
  */
 export function parseAssignments(output: string, issue: OrchIssue): Assignment[] {
   const validIds = new Set(implementerRoles().map((r) => r.id));
-  const fallback: Assignment[] = [
-    {
-      role: "spine",
-      task: `Implement issue ${issue.identifier} end to end.`,
-      steps: [
-        "Read the issue and locate the affected code in the ticket container.",
-        "Make the change, keeping it scoped to what the issue asks for.",
-        "Verify with the project's build/tests and commit on the ticket branch.",
-      ],
-    },
-  ];
-
   const match = output.match(/\{[\s\S]*\}/);
-  if (!match) return fallback;
+  if (!match) {
+    throw new Error(`Apex returned no assignment JSON for ${issue.identifier}`);
+  }
   try {
     const o = JSON.parse(match[0]);
-    if (!Array.isArray(o.assignments)) return fallback;
+    if (!Array.isArray(o.assignments) || o.assignments.length === 0) {
+      throw new Error("the assignments array is missing or empty");
+    }
     const parsed: Assignment[] = o.assignments
       .filter((a: unknown) => a && typeof a === "object")
       .map((a: Record<string, unknown>) => ({
@@ -390,30 +480,72 @@ export function parseAssignments(output: string, issue: OrchIssue): Assignment[]
           : undefined,
       }))
       .filter((a: Assignment) => validIds.has(a.role) && a.task);
-    return parsed.length ? parsed : fallback;
-  } catch {
-    return fallback;
+    if (!parsed.length) {
+      throw new Error("no assignment names a known implementer with a task");
+    }
+    const qualityError = assignmentQualityError(parsed);
+    if (qualityError) throw new Error(qualityError);
+    return parsed;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid Apex plan for ${issue.identifier}: ${reason}`);
   }
 }
 
+const GENERIC_PLAN_PATTERNS = [
+  /\bimplement (?:the |this |requested |assigned )?(?:issue|ticket|change|work)\b/i,
+  /\bread (?:the )?(?:issue|ticket)\b/i,
+  /\blocate (?:the )?(?:affected|relevant) code\b/i,
+  /\bmake (?:the |requested |necessary )?changes?\b/i,
+  /\bkeep(?:ing)? it scoped\b/i,
+  /\bfinish (?:the )?(?:implementation|issue|ticket)\b/i,
+  /\bverify (?:with|using) (?:the )?project'?s? (?:build|tests?)\b/i,
+];
+
+/** Return why a parsed plan is too vague to publish, or null when usable. */
+function assignmentQualityError(assignments: Assignment[]): string | null {
+  for (const assignment of assignments) {
+    if (GENERIC_PLAN_PATTERNS.some((pattern) => pattern.test(assignment.task))) {
+      return `${assignment.role} task is generic: "${assignment.task}"`;
+    }
+    if (!assignment.steps || assignment.steps.length < 2) {
+      return `${assignment.role} must provide at least two concrete steps`;
+    }
+    const genericStep = assignment.steps.find((step) =>
+      GENERIC_PLAN_PATTERNS.some((pattern) => pattern.test(step)),
+    );
+    if (genericStep) return `${assignment.role} step is generic: "${genericStep}"`;
+    const hasTarget = [assignment.task, ...assignment.steps].some((line) =>
+      /[`/\\]|\.[cm]?[jt]sx?\b|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[a-z]+_[a-z0-9_]+\b/.test(line) ||
+      /\b(?:module|service|repository|controller|handler|schema|migration|query|endpoint|route|component|pipeline|workflow|database|table|field|configuration|config|serverless|terraform|lambda)\b/i.test(line),
+    );
+    if (!hasTarget) {
+      return `${assignment.role} does not name a concrete code area, file, or symbol`;
+    }
+    const hasValidation = assignment.steps.some((step) =>
+      /\b(?:test|spec|lint|typecheck|build|verify|validat|compile)\w*\b/i.test(step),
+    );
+    if (!hasValidation) return `${assignment.role} does not include a validation step`;
+  }
+  return null;
+}
+
 /**
- * Render an assignment list as a Markdown plan — one section per specialist with
- * its ordered, step-by-step breakdown nested beneath. Shared by the Apex plan
- * comment, the persisted plan, and the plan-approval prompt so every surface
- * shows the same step-by-step detail (never a bare "implement the issue" line).
+ * Render Apex's concise visible plan: one LLM-authored row per specialist and a
+ * mandatory final Apex review row. Detailed handoff steps remain internal and
+ * are independently decomposed by each specialist in its child AgentSession.
  * @param assignments - the plan assignments
  * @returns Markdown suitable for a Linear comment body
  */
 function renderPlanMarkdown(assignments: Assignment[]): string {
-  return assignments
-    .map((a) => {
-      const label = ROLES[a.role]?.label ?? a.role;
-      const header = `- **${label}** — ${a.task}`;
-      if (!a.steps?.length) return header;
-      const steps = a.steps.map((s, i) => `    ${i + 1}. ${s}`).join("\n");
-      return `${header}\n${steps}`;
-    })
-    .join("\n");
+  const specialists = assignments.map((assignment) => {
+    const label = ROLES[assignment.role]?.label ?? assignment.role;
+    return `- **${label}** — ${assignment.task}`;
+  });
+  return [
+    ...specialists,
+    "- **Apex** — Review specialist work and validate the combined change",
+  ].join("\n");
 }
 
 /**
@@ -475,7 +607,12 @@ async function findPriorSessionAssignments(
   for (const session of sessions) {
     if (session.id === dispatch.agentSessionId || !session.plan) continue;
     const assignments = parsePriorSessionPlan(session.plan);
-    if (assignments.length) return { assignments, sessionId: session.id };
+    if (!assignments.length) continue;
+    const qualityError = assignmentQualityError(assignments);
+    if (!qualityError) return { assignments, sessionId: session.id };
+    ctx.api.logger.warn(
+      `[orchestrator] ${dispatch.issueIdentifier} ignored generic prior plan from ${session.id}: ${qualityError}`,
+    );
   }
   return null;
 }
@@ -496,21 +633,72 @@ async function runApexPlan(
     "Decide which specialists are needed and exactly what each must build.",
     "Assign the MINIMUM set that covers the work — prefer a single specialist unless",
     "the issue clearly spans concerns (e.g. backend + frontend).",
-    "Lay the work out STEP BY STEP: every assignment MUST carry an ordered `steps` array of",
-    "concrete actions (files/areas to touch, what to build, how to verify) — enough that a",
-    "reviewer could follow along. Do NOT hand a specialist a single vague task like",
-    '"implement the issue"; decompose it into real steps.',
+    "For Apex's visible plan, write exactly one specific `task` per specialist. It must stand",
+    "on its own as the specialist row (for example: `Spine - Add a native TMv2 HTTP server",
+    "entrypoint while preserving AWS Lambda API behavior`). Do not put substeps in `task`.",
+    "Also provide an internal ordered `steps` array with concrete files/areas, behavior, and",
+    "validation. These steps are the handoff context for the child; they are not rendered in",
+    "Apex's checklist. Do NOT hand a specialist a vague task like `implement the issue`.",
     feedback ? `\nThe user reviewed your previous plan and asked for changes:\n${feedback}\nRevise the plan accordingly.` : "",
     "",
     "Respond with ONLY this JSON object (no prose):",
     '{"assignments":[{"role":"<id>","task":"<one-line goal for this specialist>","steps":["<ordered concrete action>","<next action>"]}],"notes":"<optional>"}',
   ].filter(Boolean).join("\n");
 
-  const { output } = await runRole(ctx, dispatch, ROLES.apex, "plan", extra, issue);
-  const assignments = parseAssignments(output, issue);
+  const failures: string[] = [];
+  let assignments: Assignment[] | undefined;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const retry = failures.length
+      ? [
+          "",
+          "Your previous planning attempt was rejected by the plan validator:",
+          failures[failures.length - 1],
+          "Start a fresh answer. Return the complete JSON object after inspection; do not end on a tool call.",
+        ].join("\n")
+      : "";
+    const result = await runRole(
+      ctx,
+      dispatch,
+      ROLES.apex,
+      "plan",
+      `${extra}${retry}`,
+      issue,
+      attempt === 0
+        ? apexContextSessionId(dispatch.issueIdentifier)
+        : `${apexContextSessionId(dispatch.issueIdentifier)}-retry-${randomUUID()}`,
+    );
+    // STOP is an orchestration outcome, not invalid planner output. Do not let
+    // the generic plan validator turn an aborted model run into attempt two.
+    if (isCancelled(dispatch.issueId)) {
+      throw new Error("orchestration cancelled by user");
+    }
+    try {
+      if (!result.success) throw new Error(`planner run failed: ${result.output}`);
+      assignments = parseAssignments(result.output, issue);
+      break;
+    } catch (err) {
+      if (isCancelled(dispatch.issueId)) throw err;
+      const reason = err instanceof Error ? err.message : String(err);
+      failures.push(reason);
+      ctx.api.logger.warn(
+        `[orchestrator] ${dispatch.issueIdentifier} rejected Apex plan attempt ${attempt + 1}/2: ${reason}`,
+      );
+      if (attempt === 0) {
+        emit(ctx, dispatch, {
+          type: "thought",
+          body: "Apex did not return a concrete, complete plan; retrying in a fresh planning session.",
+        });
+      }
+    }
+  }
+  if (!assignments) {
+    throw new Error(
+      `Apex could not produce a valid implementation plan after 2 attempts: ${failures.join("; ")}`,
+    );
+  }
 
   const planText = renderPlanMarkdown(assignments);
-  await comment(ctx, dispatch, `## 🧭 Apex plan\n\n${planText}`);
+  await sessionThought(ctx, dispatch, `## 🧭 Apex plan\n\n${planText}`);
   // Persist the plan so a future session can read it back on resume.
   try { savePlan(dispatch.worktreePath, `# Plan for ${dispatch.issueIdentifier}\n\n${planText}`); } catch { /* best effort */ }
   return assignments;
@@ -519,7 +707,7 @@ async function runApexPlan(
 /**
  * Present Apex's plan to the user and ask for approval before any implementer
  * runs. Emits a clickable Approve / Request-changes elicitation into the agent
- * session (falls back to a Linear comment when there is no session).
+ * session. Coding output is never mirrored to a Linear issue comment.
  * @param ctx - hook context
  * @param dispatch - the active dispatch
  * @param assignments - the plan to present
@@ -538,7 +726,7 @@ async function presentPlanForApproval(
       .emitActivity(dispatch.agentSessionId, { type: "elicitation", body }, optionsSignal(["Approve", "Request changes"]))
       .catch((err) => ctx.api.logger.warn(`[orchestrator] plan-approval elicitation failed for ${dispatch.issueIdentifier}: ${err}`));
   } else {
-    await comment(ctx, dispatch, body);
+    throw new Error(`Plan approval requires an AgentSession for ${dispatch.issueIdentifier}`);
   }
 }
 
@@ -576,8 +764,8 @@ async function presentPreviousPlanForReuse(
 /**
  * Whether implementers run as a single steerable OpenClaw agent driving the
  * container via tools, versus direct `codex exec` per specialist. The public
- * `workerBackend` setting selects the path so stateplan and single-worker
- * orchestration obey the same configuration.
+ * `workerBackend` selects the direct container runner or an embedded,
+ * steerable OpenClaw agent.
  * @param cfg - plugin config
  * @returns true when the container-agent path should be used
  */
@@ -628,8 +816,10 @@ async function runContainerImplement(
     "  NEVER use the host `bash`/shell tool — the host is read-only and such calls are declined and waste the turn.",
     "- NEVER use `cli_codex`, `cli_claude`, or `cli_gemini` — those spawn a code process on the HOST, outside the",
     "  container. You do not have them. Delegate to specialists with `sessions_spawn`; do the rest with `container_*`.",
-    "Scope the change, then DELEGATE each piece to the right specialist SUBAGENT via sessions_spawn — do not write",
-    "the code yourself. Your subagents:",
+    "Use the approved specialist breakdown below as a strict delegation budget. Spawn each listed specialist exactly",
+    "once for its assigned slice; do not duplicate assignments or add exploratory specialists. Add one unplanned",
+    "specialist only if implementation uncovers a concrete blocker outside every approved assignment, and explain why.",
+    "Delegate implementation via sessions_spawn — do not write the code yourself. Your available subagents:",
     delegates ? `- ${delegates}` : "- (no subagents configured — implement directly via container_* tools)",
     "Your specialists are DIFFERENT agents from you, so you MUST spawn each with `context: \"isolated\"`. Do NOT use",
     "`context: \"fork\"` — fork only works for a same-agent spawn and will error for a specialist. Each isolated",
@@ -641,20 +831,16 @@ async function runContainerImplement(
     "files it will touch and how it will verify) as a brief progress update BEFORE editing — so each specialist's",
     "plan, not just yours, is visible — then post a one-line progress note every few tool batches so it never goes",
     "silent. Wait for each subagent before reviewing its work.",
-    "After they finish, VERIFY by running the project's build/tests via container_exec, and make sure every",
-    `change is committed in each repo on branch \`${dispatch.branch}\` with this structured message:`,
+    "After specialists finish, inspect their committed result and VERIFY once with container_validate, but do not take ownership of",
+    "their edits or commits. The orchestrator checks the repository state again after you return control.",
+    "Every implementation child receives the immutable workflow below independently as system context and in",
+    "its spawn task, so never issue a conflicting ownership or commit instruction.",
     "",
-    `  ${issue.identifier}: <concise summary>`,
-    "",
-    "  Changelog:",
-    "  - <observable code change>",
-    "",
-    "  Validation:",
-    "  - <command>: pass",
-    "",
-    "On a self-review remediation turn, create a NEW commit with the same structure; never amend, squash, or",
-    "overwrite an earlier commit. Do NOT push, open a PR, or start a reviewer — the orchestrator owns push, PR",
-    "creation, and review after you return control.",
+    buildImplementationWorkflowSystemPrompt({
+      identifier: issue.identifier,
+      branch: dispatch.branch,
+      audience: "lead",
+    }),
     dispatch.grillGuidance ? `\n## Clarified requirements\n${dispatch.grillGuidance}` : "",
   ]
     .filter(Boolean)
@@ -667,6 +853,11 @@ async function runContainerImplement(
   ]
     .filter(Boolean)
     .join("\n");
+
+  emit(ctx, dispatch, {
+    type: "thought",
+    body: orchestrationStartMessage(lead, "implement"),
+  });
 
   // Run as the coding LEAD agent (default "apex") so its configured
   // subagents.allowAgents apply and it can delegate via sessions_spawn.
@@ -724,7 +915,35 @@ async function runImplementPhase(
 ): Promise<PhaseResult> {
   const limit = maxRework(ctx.pluginConfig);
   const gateOn = planApprovalEnabled(ctx.pluginConfig);
-  let approval = gateOn ? getPlanApproval(dispatch.issueId) : undefined;
+  let approval = getPlanApproval(dispatch.issueId);
+  if (!gateOn && approval?.kind !== "review-remediation") approval = undefined;
+
+  if (approval?.kind === "review-remediation" && approval.status === "reuse_pending") {
+    // A review contract must never be offered as an old implementation plan.
+    // Normalize state persisted by older releases and let Apex route a fresh,
+    // bounded remediation assignment from the actual review findings.
+    approval = {
+      ...approval,
+      status: "approved",
+      assignments: undefined,
+      agentSessionId: dispatch.agentSessionId,
+    };
+    savePlanApproval(approval);
+  }
+
+  // Older deployments persisted the hard-coded generic fallback as though it
+  // were an Apex-authored plan. Never offer that stale data for reuse or treat
+  // it as an approved plan after this validator is deployed.
+  if (approval?.assignments?.length) {
+    const qualityError = assignmentQualityError(approval.assignments);
+    if (qualityError) {
+      ctx.api.logger.warn(
+        `[orchestrator] ${dispatch.issueIdentifier} discarded invalid saved plan: ${qualityError}`,
+      );
+      approval = undefined;
+    }
+  }
+  const reviewRemediation = approval?.kind === "review-remediation" && approval.status === "approved";
 
   // If the local gate predates this deployment (or was already cleaned up),
   // recover the newest structured Apex plan directly from prior Linear
@@ -748,6 +967,7 @@ async function runImplementPhase(
 
   const previousSessionPlan = Boolean(
     gateOn &&
+    !reviewRemediation &&
     approval?.assignments?.length &&
     approval.agentSessionId !== dispatch.agentSessionId &&
     (approval.status === "pending" || approval.status === "consumed"),
@@ -770,7 +990,27 @@ async function runImplementPhase(
   if (previousSessionPlan) {
     assignments = approval?.assignments as Assignment[];
   } else if (approval?.status === "approved") {
-    assignments = approval.assignments?.length ? approval.assignments : await runApexPlan(ctx, dispatch, issue);
+    assignments = approval.assignments?.length
+      ? approval.assignments
+      : await runApexPlan(
+          ctx,
+          dispatch,
+          issue,
+          reviewRemediation
+            ? [
+                "This is reviewer-requested remediation, not a new implementation plan.",
+                "Route the minimum bounded correction needed for the blocking findings below.",
+                "Do not reopen requirements, repeat /grill-me, or expand the approved scope.",
+                "The remediation must be a separate commit after the reviewed commit.",
+                "",
+                approval.reviewFindings ?? "The review returned without detailed findings.",
+              ].join("\n")
+            : undefined,
+        );
+    if (reviewRemediation && !approval.assignments?.length) {
+      approval = { ...approval, assignments };
+      savePlanApproval(approval);
+    }
   } else if (approval?.status === "replan") {
     const feedback = /^create_new_plan$/i.test(resumeGuidance?.trim() ?? "")
       ? undefined
@@ -784,11 +1024,10 @@ async function runImplementPhase(
     assignments = await runApexPlan(ctx, dispatch, issue);
   }
 
-  // Nest Apex's plan under the Implement row of the session plan as a per-
-  // specialist tree: one row per specialist (Spine, Forge, …), with that
-  // specialist's ordered steps beneath it. Statuses flip live as each spawned
-  // subagent starts/finishes (see the subagent lifecycle hooks). Shown at the
-  // approval gate too. A specialist with no steps falls back to its task line.
+  // Publish Apex's LLM-authored plan only after it has passed validation. The
+  // parent checklist intentionally shows one concise row per specialist; the
+  // detailed internal steps are handed to the child, whose own LLM-authored
+  // checklist lives in its separate AgentSession.
   const sessionPlan = getSessionPlan(dispatch.issueIdentifier);
   const implementPhaseIndex = dispatch.phaseIndex ?? 0;
   const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -799,7 +1038,6 @@ async function runImplementPhase(
     steps: (a.steps?.length ? a.steps : [a.task]).map((step) => clip(step, 90)),
   }));
   sessionPlan?.setAssignments(implementPhaseIndex, planAssignments);
-  sessionPlan?.clearPreparing();
   await sessionPlan?.flush();
 
   // A fresh AgentSession found an older Apex plan. Stop here and let the user
@@ -818,9 +1056,14 @@ async function runImplementPhase(
   // Plan-approval gate: pause for the user's sign-off BEFORE any implementer runs.
   // Fires on a fresh planning turn or while iterating the plan (pending approval);
   // a plain STOP→continue (resumeGuidance with no pending approval) is NOT gated.
-  if (gateOn && approval?.status === "approved") {
+  if (approval?.status === "approved") {
     consumePlanApproval(dispatch.issueId);
-    emit(ctx, dispatch, { type: "thought", body: "✅ Plan approved — implementing." });
+    emit(ctx, dispatch, {
+      type: "thought",
+      body: reviewRemediation
+        ? "🔁 Applying the blocking review findings directly; no second plan approval is required."
+        : "✅ Plan approved — implementing.",
+    });
   } else if (
     gateOn &&
     (approval?.status === "pending" || approval?.status === "replan" || !resumeGuidance)
@@ -832,6 +1075,7 @@ async function runImplementPhase(
       issueIdentifier: dispatch.issueIdentifier,
       agentSessionId: dispatch.agentSessionId,
       status: "pending",
+      kind: "initial",
       assignments,
       sourceAgentSessionId: dispatch.agentSessionId,
       rounds,
@@ -884,17 +1128,13 @@ async function runImplementPhase(
         const commitContract = [
           a.task,
           "",
-          `Commit all changes on ${dispatch.branch} using this structure:`,
-          `${issue.identifier}: <concise summary>`,
-          "",
-          "Changelog:",
-          "- <observable code change>",
-          "",
-          "Validation:",
-          "- <command>: pass",
-          attempt > 0
-            ? "This is self-review remediation: create a NEW commit; do not amend or squash the coder commit."
-            : "",
+          buildImplementationWorkflowSystemPrompt({
+            identifier: issue.identifier,
+            branch: dispatch.branch,
+            audience: "specialist",
+            roleLabel: role.label,
+          }),
+          attempt > 0 ? "This invocation is remediation and therefore requires a separate new commit." : "",
         ].filter(Boolean).join("\n");
         const { success, output } = await runRole(
           ctx,
@@ -939,7 +1179,10 @@ async function runImplementPhase(
         body: `⚠️ ${lastReason} (attempt ${attempt + 1}/${limit + 1})`,
       });
       if (attempt < limit) continue;
-      break; // budget spent — ship whatever is committed (self-review is advisory)
+      return {
+        success: false,
+        reason: `${lastReason}; publication was not attempted because implementation finalization failed`,
+      };
     }
 
     // No-change guard: never review an untouched workspace, even when an agent
@@ -981,7 +1224,7 @@ async function runImplementPhase(
         body: `⚠️ ${lastReason} (attempt ${attempt + 1}/${limit + 1})`,
       });
       if (attempt < limit) continue;
-      break; // budget spent — ship the committed work; format is a code-review note
+      return { success: false, reason: lastReason };
     }
     const requiresNewCommit =
       attempt > 0 ||
@@ -996,7 +1239,7 @@ async function runImplementPhase(
         body: `⚠️ ${lastReason} (attempt ${attempt + 1}/${limit + 1})`,
       });
       if (attempt < limit) continue;
-      break; // budget spent — ship the commits we do have rather than block
+      return { success: false, reason: lastReason };
     }
 
     // Apex self-review — read-only, gates the phase.
@@ -1023,8 +1266,12 @@ async function runImplementPhase(
     if (verdict.pass) {
       sessionPlan?.setPhaseAssignmentsStatus(implementPhaseIndex, "completed");
       await sessionPlan?.flush();
-      const publication = await openPr(ctx, dispatch, issue);
-      if (publication.success) return { success: true };
+      const reviewedHeads = new Map(
+        repoStatuses
+          .filter(({ status }) => status.commitsAhead > 0)
+          .map(({ repo, status }) => [repo, status.lastCommit]),
+      );
+      const publication = await openPr(ctx, dispatch, issue, undefined, reviewedHeads);
       return publication;
     }
 
@@ -1057,9 +1304,9 @@ async function runImplementPhase(
     }
   }
 
-  // Attempt budget spent. Self-review is advisory — publish whatever valid
-  // committed work exists so a human code review can proceed, attaching any
-  // unresolved findings to the PR. Blocks only when nothing is committed.
+  // Attempt budget spent. Self-review findings remain advisory, but repository
+  // finalization is not: shipImplementation re-verifies a clean, structured,
+  // committed state before allowing human code review to begin.
   return shipImplementation(
     ctx,
     dispatch,
@@ -1137,6 +1384,171 @@ export function hasAnyChanges(dispatch: ActiveDispatch): boolean {
 }
 
 /**
+ * Validate the repository invariants required before review/publication.
+ * @param repoStatuses - current status for every prepared repository
+ * @param issue - issue whose structured commit prefix is required
+ * @param expectedHeads - optional exact SHAs approved by Apex Reviewer
+ * @returns a human-readable invariant failure, or undefined when publishable
+ */
+function publicationReadinessError(
+  repoStatuses: Array<{ repo: string; status: ContainerGitStatus }>,
+  issue: OrchIssue,
+  expectedHeads?: Map<string, string>,
+): string | undefined {
+  const dirtyRepos = repoStatuses
+    .filter(({ status }) => status.hasUncommitted)
+    .map(({ repo }) => repo);
+  if (dirtyRepos.length) {
+    return `working tree is not clean in ${dirtyRepos.join(", ")}`;
+  }
+
+  const unstructuredRepos = repoStatuses
+    .filter(({ status }) => status.commitsAhead > 0)
+    .filter(({ status }) =>
+      !status.lastCommitMessage.startsWith(`${issue.identifier}:`) ||
+      !/(?:^|\n)Changelog:\s*(?:\n|$)/.test(status.lastCommitMessage) ||
+      !/(?:^|\n)Validation:\s*(?:\n|$)/.test(status.lastCommitMessage),
+    )
+    .map(({ repo }) => repo);
+  if (unstructuredRepos.length) {
+    return (
+      `commit message in ${unstructuredRepos.join(", ")} must start with ` +
+      `"${issue.identifier}:" and include Changelog: and Validation: sections`
+    );
+  }
+
+  if (expectedHeads) {
+    const changedAfterReview = repoStatuses
+      .filter(({ repo, status }) => {
+        const reviewed = expectedHeads.get(repo);
+        return reviewed !== undefined && reviewed !== status.lastCommit;
+      })
+      .map(({ repo }) => repo);
+    const missingReviewedRepos = [...expectedHeads.keys()].filter(
+      (repo) => !repoStatuses.some((candidate) => candidate.repo === repo),
+    );
+    const addedAfterReview = repoStatuses
+      .filter(({ repo, status }) => status.commitsAhead > 0 && !expectedHeads.has(repo))
+      .map(({ repo }) => repo);
+    const mismatched = [...changedAfterReview, ...missingReviewedRepos, ...addedAfterReview];
+    if (mismatched.length) {
+      return `reviewed commit changed before publication in ${[...new Set(mismatched)].join(", ")}`;
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Build the PR "### Changes" bullets from the branch's structured commits. Pulls
+ * the `Changelog:` bullets out of each commit (per the implementer commit
+ * contract), de-duplicates them preserving order, and falls back to commit
+ * subjects (minus the `IDENTIFIER:` prefix) when no Changelog blocks are present.
+ * @param commitMessages - full commit messages on the branch, oldest→newest
+ * @param identifier - ticket identifier, stripped from subject fallbacks
+ * @returns concise, de-duplicated change bullets for the PR body
+ */
+export function collectPrChanges(commitMessages: string[], identifier: string): string[] {
+  const bullets: string[] = [];
+  for (const msg of commitMessages) {
+    const section = /(?:^|\n)Changelog:[ \t]*\n([\s\S]*?)(?=\n[ \t]*\n|\n[ \t]*Validation:|$)/.exec(msg);
+    if (!section) continue;
+    for (const raw of section[1].split("\n")) {
+      const item = raw.trim().replace(/^[-*]\s*/, "").trim();
+      if (item) bullets.push(item);
+    }
+  }
+  if (bullets.length) return [...new Set(bullets)];
+  // Fallback: use commit subjects without the "IDENTIFIER:" prefix.
+  const prefix = new RegExp(`^${identifier}:\\s*`);
+  return [
+    ...new Set(
+      commitMessages
+        .map((m) => m.split("\n")[0].trim().replace(prefix, "").trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+/** Resolve a bounded millisecond duration from plugin configuration. */
+function configuredDuration(
+  pluginConfig: Record<string, unknown> | undefined,
+  key: string,
+  fallback: number,
+): number {
+  const value = pluginConfig?.[key];
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? value
+    : fallback;
+}
+
+/** Stable identity for comparing a newly opened PR with a Linear attachment. */
+function pullRequestPublicationKey(url: string): string {
+  const parsed = parseGitHubPullRequestUrl(url);
+  if (parsed) return `${parsed.repository.toLowerCase()}#${parsed.number}`;
+  return url.trim().replace(/[?#].*$/, "").replace(/\/$/, "").toLowerCase();
+}
+
+/** Wait without blocking the event loop. */
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Wait until every newly opened GitHub PR is visible as a Linear issue
+ * attachment and remains visible for a settlement window. Linear's GitHub
+ * integration may update the issue state asynchronously when it attaches a
+ * PR; waiting here ensures the orchestrator's Code Review transition is the
+ * final state write rather than being overwritten by that automation.
+ * @param ctx - orchestration dependencies and publication timing config
+ * @param issueId - Linear issue id receiving the PR attachments
+ * @param pullRequestUrls - newly opened GitHub pull-request URLs
+ * @returns true once all PRs remain attached for the settlement window
+ */
+export async function waitForLinearPullRequestPublication(
+  ctx: HookContext,
+  issueId: string,
+  pullRequestUrls: string[],
+): Promise<boolean> {
+  if (!pullRequestUrls.length) return true;
+  const timeoutMs = configuredDuration(ctx.pluginConfig, "pullRequestSyncTimeoutMs", 45_000);
+  const pollMs = configuredDuration(ctx.pluginConfig, "pullRequestSyncPollMs", 750);
+  const settleMs = configuredDuration(ctx.pluginConfig, "pullRequestSettleMs", 5_000);
+  const expected = new Set(pullRequestUrls.map(pullRequestPublicationKey));
+  const deadline = Date.now() + timeoutMs;
+  let firstObservedAt: number | undefined;
+
+  do {
+    try {
+      const details = await ctx.linearApi.getIssueDetails(issueId);
+      const attached = new Set(
+        (details.attachments?.nodes ?? []).map((attachment) =>
+          pullRequestPublicationKey(attachment.url),
+        ),
+      );
+      const allAttached = [...expected].every((key) => attached.has(key));
+      if (allAttached) {
+        firstObservedAt ??= Date.now();
+        if (Date.now() - firstObservedAt >= settleMs) return true;
+      } else {
+        firstObservedAt = undefined;
+      }
+    } catch (err) {
+      firstObservedAt = undefined;
+      ctx.api.logger.warn(
+        `[orchestrator] could not confirm Linear PR attachment for ${issueId}: ${err}`,
+      );
+    }
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) break;
+    await wait(Math.min(Math.max(pollMs, 25), remainingMs));
+  } while (Date.now() <= deadline);
+
+  return false;
+}
+
+/**
  * Open a PR per changed repo (cross-repo aware) from inside the container so the
  * Code Review phase has something to review. Repos with no changes are skipped.
  */
@@ -1145,26 +1557,66 @@ async function openPr(
   dispatch: ActiveDispatch,
   issue: OrchIssue,
   selfReviewNote?: string,
+  expectedHeads?: Map<string, string>,
 ): Promise<PhaseResult> {
   const repos = dispatch.containerRepos ?? [];
   if (!dispatch.containerName || !repos.length) {
     ctx.api.logger.warn(`[orchestrator] ${issue.identifier} no container/repos to open a PR`);
     return { success: false, reason: "no ticket container or repositories were available for publication" };
   }
-  const opened: string[] = [];
+  let preflightStatuses: Array<{ repo: string; status: ContainerGitStatus }>;
+  try {
+    preflightStatuses = readRepoStatuses(dispatch);
+  } catch (err) {
+    return { success: false, reason: `could not verify publication preconditions: ${err}` };
+  }
+  const preflightError = publicationReadinessError(preflightStatuses, issue, expectedHeads);
+  if (preflightError) {
+    ctx.api.logger.warn(
+      `[orchestrator] publication precondition failed for ${issue.identifier}: ${preflightError}`,
+    );
+    return {
+      success: false,
+      reason: `publication precondition failed: ${preflightError}`,
+    };
+  }
+  const opened: Array<{ repo: string; url: string }> = [];
   const failures: string[] = [];
   const note = selfReviewNote?.trim();
   const flagged = note
     ? `> ⚠️ **Unresolved self-review findings** — the autonomous fix loop did not fully clear these; ` +
       `flagged here for code review:\n>\n${note.split("\n").map((line) => `> ${line}`).join("\n")}\n\n`
     : "";
-  const body = `Implements ${issue.identifier}.\n\n${flagged}_Opened by the state-driven agent pipeline (Apex → implementers → self-review)._`;
   for (const repo of repos) {
     try {
-      const status = containerGitStatus(dispatch.containerName, repo);
+      const status = preflightStatuses.find((candidate) => candidate.repo === repo)?.status;
+      if (!status) {
+        failures.push(`**${repo}**: publication preflight did not return repository status`);
+        continue;
+      }
       if (!status.hasChanges) {
         continue;
       }
+      // Concise changelog from THIS repo's structured commits. The status probe
+      // only carries the last commit, so read the full branch log (base..HEAD)
+      // and fall back to the last commit if that read is empty/unavailable.
+      let branchMessages: string[] = [];
+      try {
+        branchMessages = containerBranchCommitMessages(dispatch.containerName, repo);
+      } catch {
+        /* fall back to last commit below */
+      }
+      if (!branchMessages.length && status.lastCommitMessage) {
+        branchMessages = [status.lastCommitMessage];
+      }
+      const changes = collectPrChanges(branchMessages, issue.identifier);
+      const body = [
+        `Implements ${issue.identifier}.`,
+        flagged.trim(),
+        changes.length ? `### Changes\n${changes.map((b) => `- ${b}`).join("\n")}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
       const prUrl = await openPrInContainer(
         dispatch.containerName,
         repo,
@@ -1173,21 +1625,35 @@ async function openPr(
         body,
         ctx.pluginConfig,
       );
-      if (prUrl) opened.push(`**${repo}**: ${prUrl}`);
+      if (prUrl) opened.push({ repo, url: prUrl });
     } catch (err) {
       ctx.api.logger.warn(`[orchestrator] PR failed for ${issue.identifier}/${repo}: ${err}`);
       failures.push(`**${repo}**: ${String(err).slice(0, 200)}`);
     }
   }
   if (opened.length) {
+    if (dispatch.agentSessionId && typeof ctx.linearApi.updateSession === "function") {
+      await ctx.linearApi.updateSession(dispatch.agentSessionId, {
+        addedExternalUrls: opened.map(({ repo, url }) => ({
+          label: `${repo} PR`,
+          url,
+        })),
+      }).catch((err) => {
+        ctx.api.logger.warn(
+          `[orchestrator] could not associate PR(s) with AgentSession ${dispatch.agentSessionId}: ${err}`,
+        );
+      });
+    }
     const caveat = note
       ? `\n\n> ⚠️ Shipped with unresolved self-review findings (carried on the PR for code review):\n> ${note.split("\n").join("\n> ")}`
       : "";
-    await comment(ctx, dispatch, `## ✅ Implementation complete\n\nPR(s):\n${opened.map((o) => `- ${o}`).join("\n")}${caveat}`);
-    if (!failures.length) return { success: true };
+    await sessionThought(ctx, dispatch, `## ✅ Implementation complete\n\nPR(s):\n${opened.map(({ repo, url }) => `- **${repo}**: ${url}`).join("\n")}${caveat}`);
+    if (!failures.length) {
+      return { success: true, publicationUrls: opened.map(({ url }) => url) };
+    }
   }
   if (failures.length) {
-    await comment(ctx, dispatch, `## ⚠️ Implementation complete, PR creation failed\n\n${failures.map((f) => `- ${f}`).join("\n")}`);
+    await sessionThought(ctx, dispatch, `## ⚠️ Implementation complete, PR creation failed\n\n${failures.map((f) => `- ${f}`).join("\n")}`);
     return {
       success: false,
       reason: `could not publish every changed repository: ${failures.join("; ")}`,
@@ -1200,10 +1666,9 @@ async function openPr(
 
 /**
  * Publish the committed implementation to a PR once the attempt budget is spent,
- * REGARDLESS of the self-review verdict. Self-review is advisory: it drives the
- * autonomous fix loop within the budget, but must never block shipping — a human
- * code review is the real gate. Any unresolved findings ride along on the PR.
- * Blocks only when there is genuinely nothing committed to publish.
+ * after the self-review attempt budget is spent. Code findings are advisory and
+ * ride along on the PR for human review, but repository finalization is a hard
+ * gate: dirty or structurally invalid commits are never published.
  * @param ctx - hook context
  * @param dispatch - the active dispatch
  * @param issue - the issue context
@@ -1223,6 +1688,14 @@ async function shipImplementation(
     repoStatuses = readRepoStatuses(dispatch);
   } catch (err) {
     return { success: false, reason: `could not verify committed implementation output: ${err}` };
+  }
+  const readinessError = publicationReadinessError(repoStatuses, issue);
+  if (readinessError) {
+    return {
+      success: false,
+      reason: `implementation finalization failed: ${readinessError}`,
+      details: findings || undefined,
+    };
   }
   // Only committed work is shippable — a PR needs commits ahead of base.
   if (!repoStatuses.some(({ status }) => status.commitsAhead > 0)) {
@@ -1263,6 +1736,49 @@ function reviewAuditFocus(role: RoleDef): string {
   }
 }
 
+interface LinkedPullRequestReadiness {
+  pullRequest: NonNullable<ActiveDispatch["reviewPullRequests"]>[number];
+  readiness: PullRequestMergeReadiness;
+}
+
+/** Read live merge readiness for every PR before or after the lead review. */
+async function inspectLinkedPullRequestReadiness(
+  ctx: HookContext,
+  dispatch: ActiveDispatch,
+): Promise<LinkedPullRequestReadiness[]> {
+  const pullRequests = dispatch.reviewPullRequests ?? [];
+  if (!pullRequests.length) throw new Error("no linked pull request is available for merge-readiness review");
+  return Promise.all(
+    pullRequests.map(async (pullRequest) => ({
+      pullRequest,
+      readiness: await inspectPullRequestMergeReadiness(
+        pullRequest.repository,
+        pullRequest.number,
+        ctx.pluginConfig,
+      ),
+    })),
+  );
+}
+
+/** Render deterministic PR evidence and the independent-verdict requirement. */
+function mergeReadinessReviewContext(readiness: LinkedPullRequestReadiness[]): string {
+  return [
+    "## Independent code review, then final readiness gate",
+    ...readiness.map(({ readiness: result }) => result.context),
+    [
+      "Always complete the substantive code review before considering merge readiness.",
+      "Read the entire changed surface and inspect every relevant review comment, including feedback from humans.",
+      "Do not stop early, shorten the review, or publish a CI-only verdict because a check is failing or running.",
+      "A truncated diff preview is not sufficient evidence for a verdict; inspect the remaining files and relevant code paths.",
+      "Report concrete code findings first. Another reviewer's pending approval, change request, or unresolved thread is evidence to inspect, never a reason by itself to REQUEST_CHANGES.",
+      "Only when the code would otherwise pass may a remaining final merge-gate finding become the fallback reason to REQUEST_CHANGES.",
+      "Checks still running are context and do not postpone review.",
+      "Do not wait for another reviewer and do not expose provider field names or aggregate merge-state values in the published review.",
+      "The orchestrator re-checks final merge readiness after a passing code verdict.",
+    ].join(" "),
+  ].join("\n\n");
+}
+
 /** Re-fetch and reset every linked PR head in the issue's existing container. */
 async function syncReviewSandbox(ctx: HookContext, dispatch: ActiveDispatch): Promise<string | null> {
   const pullRequests = dispatch.reviewPullRequests ?? [];
@@ -1293,6 +1809,48 @@ function reviewInfrastructureFailure(output: string): string | null {
     /No active Linear issue for this session|cannot resolve a container|No container is registered/i,
   ];
   return patterns.some((pattern) => pattern.test(output)) ? compact : null;
+}
+
+/**
+ * Reconcile an approving reviewer's prior inline findings on every linked PR.
+ * The container helper resolves only threads whose root author is the
+ * authenticated reviewer App, so human feedback is never closed by automation.
+ */
+async function reconcileApprovedReviewerThreads(
+  ctx: HookContext,
+  dispatch: ActiveDispatch,
+): Promise<{ resolved: number; error?: string }> {
+  if (!dispatch.containerName) {
+    return { resolved: 0, error: "no ticket container is available for review-thread reconciliation" };
+  }
+  let resolved = 0;
+  for (const pullRequest of dispatch.reviewPullRequests ?? []) {
+    const result = await resolveReviewerThreadsInContainer(
+      dispatch.containerName,
+      pullRequest.repoName,
+      pullRequest.url,
+      pullRequest.number,
+      ctx.pluginConfig,
+    );
+    if (result.status !== 0) {
+      return {
+        resolved,
+        error: `${pullRequest.url}: ${result.stderr.trim().slice(0, 500) || "thread reconciliation failed"}`,
+      };
+    }
+    try {
+      const payload = JSON.parse(result.stdout) as { resolved?: unknown };
+      const count = Number(payload.resolved ?? 0);
+      if (!Number.isInteger(count) || count < 0) throw new Error("invalid resolved count");
+      resolved += count;
+    } catch (err) {
+      return {
+        resolved,
+        error: `${pullRequest.url}: invalid thread reconciliation response (${String(err).slice(0, 200)})`,
+      };
+    }
+  }
+  return { resolved };
 }
 
 /**
@@ -1368,12 +1926,11 @@ async function publishReviewBundle(
   ctx.api.logger.warn(
     `[orchestrator] ${dispatch.issueIdentifier} GitHub review publication failed: ${publicationFailures.join("; ")}`,
   );
-  await ctx.linearApi.createComment(
-    dispatch.issueId,
-    `${body}\n\n> GitHub publication failed; preserved in Linear instead.\n> ${publicationFailures.join("\n> ")}`,
-  ).catch((err) => {
-    ctx.api.logger.warn(`[orchestrator] Linear review fallback failed for ${dispatch.issueIdentifier}: ${err}`);
-  });
+  await sessionThought(
+    ctx,
+    dispatch,
+    `${body}\n\n> GitHub publication failed; preserved in this coding session instead.\n> ${publicationFailures.join("\n> ")}`,
+  );
 }
 
 /**
@@ -1476,6 +2033,19 @@ async function runReviewPhase(
       infrastructureFailure: true,
     };
   }
+  let mergeReadiness: LinkedPullRequestReadiness[] = [];
+  if (role.reviewStyle === "approve") {
+    try {
+      mergeReadiness = await inspectLinkedPullRequestReadiness(ctx, dispatch);
+    } catch (error) {
+      return {
+        success: false,
+        reason: `${role.label} could not inspect live PR merge readiness`,
+        details: String(error).slice(0, 1_000),
+        infrastructureFailure: true,
+      };
+    }
+  }
   const workspace = buildWorkspacePrompt({
     identifier: dispatch.issueIdentifier,
     repos: (dispatch.containerRepos ?? []).map((r) => ({ name: r, workdir: repoWorkdir(r) })),
@@ -1488,9 +2058,97 @@ async function runReviewPhase(
   const focus = [
     workspace,
     reviewAuditFocus(role),
+    mergeReadiness.length ? mergeReadinessReviewContext(mergeReadiness) : "",
     resumeGuidance ? `User continuation after pausing: ${resumeGuidance}` : "",
   ].filter(Boolean).join("\n\n");
   const verdict = await runStructuredReview(ctx, dispatch, issue, role, focus);
+  if (verdict.pass && role.reviewStyle === "approve") {
+    const reconciliation = await reconcileApprovedReviewerThreads(ctx, dispatch);
+    if (reconciliation.error) {
+      return {
+        success: false,
+        reason: `${role.label} approved the code but could not reconcile its prior review threads`,
+        details: reconciliation.error,
+        infrastructureFailure: true,
+        review: { role, verdict },
+      };
+    }
+    if (reconciliation.resolved > 0) {
+      emit(ctx, dispatch, {
+        type: "thought",
+        body: `✅ ${role.label} resolved ${reconciliation.resolved} addressed review thread${reconciliation.resolved === 1 ? "" : "s"}.`,
+      });
+    }
+    let postReviewReadiness: LinkedPullRequestReadiness[];
+    try {
+      postReviewReadiness = await inspectLinkedPullRequestReadiness(ctx, dispatch);
+    } catch (error) {
+      return {
+        success: false,
+        reason: `${role.label} approved the code but post-review merge readiness could not be verified`,
+        details: String(error).slice(0, 1_000),
+        infrastructureFailure: true,
+        review: { role, verdict },
+      };
+    }
+    const blocked = postReviewReadiness.filter(({ readiness }) => readiness.blockers.length > 0);
+    if (blocked.length) {
+      const details = blocked
+        .map(({ readiness }) => readiness.context)
+        .join("\n\n");
+      const body = [
+        "Technical readiness review: changes requested.",
+        "",
+        "The substantive code review passed, but the pull request still has final merge-gate findings:",
+        ...blocked.flatMap(({ readiness }) => readiness.blockers.map((blocker) => `- ${blocker}`)),
+        "",
+        "Resolve these blockers and request review again.",
+      ].join("\n");
+      const publicationErrors: string[] = [];
+      for (const { pullRequest } of blocked) {
+        if (!dispatch.containerName) {
+          publicationErrors.push(`${pullRequest.url}: no ticket container`);
+          continue;
+        }
+        const published = await publishPullRequestReviewInContainer(
+          dispatch.containerName,
+          pullRequest.repoName,
+          pullRequest.url,
+          body,
+          false,
+          ctx.pluginConfig,
+        );
+        if (published.status !== 0) {
+          publicationErrors.push(`${pullRequest.url}: ${published.stderr.trim().slice(0, 300)}`);
+        }
+      }
+      if (publicationErrors.length) {
+        return {
+          success: false,
+          reason: `${role.label} detected final merge-gate findings but could not publish the corrective review`,
+          details: `${details}\n\n${publicationErrors.join("\n")}`,
+          infrastructureFailure: true,
+          review: { role, verdict },
+        };
+      }
+      const blockedVerdict = {
+        ...verdict,
+        pass: false,
+        reason: "pull request has final merge-gate findings",
+        output: `${verdict.output}\n\n${details}`,
+      };
+      emit(ctx, dispatch, {
+        type: "thought",
+        body: `❌ ${role.label} final readiness gate — ${blocked.flatMap(({ readiness }) => readiness.blockers).join("; ")}`,
+      });
+      return {
+        success: false,
+        reason: `${role.label}: pull request has final merge-gate findings`,
+        details,
+        review: { role, verdict: blockedVerdict },
+      };
+    }
+  }
   emit(ctx, dispatch, {
     type: "thought",
     body: `${verdict.pass ? "✅" : "❌"} ${role.label} review — ${verdict.pass ? "pass" : "fail"}: ${verdict.reason}`,
@@ -1514,10 +2172,169 @@ async function runReviewPhase(
 // Deterministic state transition + delegate lifecycle
 // ---------------------------------------------------------------------------
 
+const QA_GENERATION_TOOLS_DENY = [
+  "group:fs",
+  "group:web",
+  "group:memory",
+  "sessions_list",
+  "sessions_history",
+  "linear_issues",
+  "container_exec",
+  "container_read_file",
+  "container_search_code",
+  "container_git_status",
+  "container_validate",
+  "container_apply_patch",
+  "openclawcontainer_exec",
+  "openclawcontainer_read_file",
+  "openclawcontainer_search_code",
+  "openclawcontainer_git_status",
+  "openclawcontainer_validate",
+  "openclawcontainer_apply_patch",
+];
+
+/** Whether a resolved workflow state is the human/code-review handoff. */
+function isCodeReviewState(stateName: string): boolean {
+  return /\bcode[\s-]*review\b/i.test(stateName);
+}
+
+/** Read the committed branch messages used as grounded QA-generation evidence. */
+function qaCommitEvidence(dispatch: ActiveDispatch): string {
+  if (!dispatch.containerName) throw new Error("the ticket container is unavailable");
+  const evidence: string[] = [];
+  for (const repo of dispatch.containerRepos ?? []) {
+    let messages: string[] = [];
+    try {
+      messages = containerBranchCommitMessages(dispatch.containerName, repo);
+    } catch {
+      // Fall through to the already-validated HEAD commit below.
+    }
+    if (!messages.length) {
+      const status = containerGitStatus(dispatch.containerName, repo);
+      if (status.lastCommitMessage) messages = [status.lastCommitMessage];
+    }
+    if (messages.length) {
+      evidence.push(`### Repository: ${repo}\n${messages.join("\n\n--- commit ---\n\n")}`);
+    }
+  }
+  if (!evidence.length) throw new Error("no committed implementation evidence was available");
+  return evidence.join("\n\n").slice(0, 24_000);
+}
+
+/** Ask LilCoder's existing Apex context for a human-facing QA handoff. */
+async function generateQaInstructions(
+  ctx: HookContext,
+  dispatch: ActiveDispatch,
+  issue: OrchIssue,
+): Promise<string> {
+  const evidence = qaCommitEvidence(dispatch);
+  const issueBody = removeQaInstructions(issue.description).slice(0, 18_000);
+  const system = [
+    "You are LilCoder's QA handoff writer.",
+    "Generate human-executable QA Instructions from the supplied issue and committed implementation evidence.",
+    "Do not call tools and do not change code, Git, Linear, or GitHub. Return only the requested Markdown.",
+    "Follow the current Littledata ticket convention exactly:",
+    "- Start with `## QA Instructions`.",
+    "- Group checks under specific `### <Category>` headings chosen for this change.",
+    "- Every category must contain one or more unchecked `- [ ]` items.",
+    "- Each item is one Markdown line stating a human action and an observable expected result.",
+    "- Keep the checks issue-specific; do not write generic placeholders.",
+    "- Include regression/smoke coverage when existing behavior could be affected.",
+    "- Include setup, data, integration, observability, or error-path categories only when relevant.",
+    "- Never pre-check an item and never use unit-test, lint, build, or source-inspection commands as human QA.",
+    "- Use 1-8 concise categories and no prose outside category checklists.",
+  ].join("\n");
+  let validationFailure = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const message = [
+      `Issue ${issue.identifier}: ${issue.title}`,
+      issueBody ? `\nIssue body without prior QA instructions:\n${issueBody}` : "",
+      `\nCommitted implementation evidence:\n${evidence}`,
+      validationFailure
+        ? `\nYour prior response was rejected: ${validationFailure}\nReturn a complete corrected section.`
+        : "",
+    ].filter(Boolean).join("\n");
+    const result = await runAgent({
+      api: ctx.api,
+      agentId: codingLeadAgentId(ctx.pluginConfig),
+      // Reuse Apex's implementation context instead of creating another
+      // OpenClaw session; the evidence above remains the source of truth.
+      sessionId: `linear-impl-${dispatch.issueIdentifier}`,
+      message,
+      extraSystemPrompt: system,
+      readOnly: true,
+      toolsDeny: QA_GENERATION_TOOLS_DENY,
+      issueIdentifier: dispatch.issueIdentifier,
+      streaming: dispatch.agentSessionId
+        ? {
+            linearApi: ctx.linearApi,
+            agentSessionId: dispatch.agentSessionId,
+            ephemeralActivity: true,
+          }
+        : undefined,
+      abortKey: dispatch.issueId,
+    });
+    if (isCancelled(dispatch.issueId)) throw new Error("QA generation was cancelled by the user");
+    if (!result.success) {
+      validationFailure = result.output || "the QA writer failed";
+      continue;
+    }
+    try {
+      return normalizeQaInstructions(result.output);
+    } catch (err) {
+      validationFailure = err instanceof Error ? err.message : String(err);
+      ctx.api.logger.warn(
+        `[orchestrator] ${issue.identifier} rejected QA instructions attempt ${attempt + 1}/2: ${validationFailure}`,
+      );
+    }
+  }
+  throw new Error(`LilCoder could not produce valid QA Instructions: ${validationFailure}`);
+}
+
+/** Generate and persist the terminal QA section before code review. */
+async function ensureQaInstructions(
+  ctx: HookContext,
+  dispatch: ActiveDispatch,
+  issue: OrchIssue,
+): Promise<void> {
+  await sessionThought(
+    ctx,
+    dispatch,
+    "## 🧪 Preparing QA Instructions\n\nLilCoder is deriving the human QA checklist from the committed implementation.",
+  );
+  const latest = await ctx.linearApi.getIssueDetails(dispatch.issueId);
+  const latestDescription = latest.description ?? issue.description ?? "";
+  const qa = await generateQaInstructions(ctx, dispatch, {
+    ...issue,
+    description: latestDescription,
+  });
+  // Generation is asynchronous. Reread immediately before the write so a
+  // human edit or late Linear Asks enrichment is preserved rather than being
+  // overwritten by the description snapshot used to ground the model.
+  const beforeWrite = await ctx.linearApi.getIssueDetails(dispatch.issueId);
+  const description = appendQaInstructions(
+    beforeWrite.description ?? latestDescription,
+    qa,
+  );
+  const updated = await ctx.linearApi.updateIssue(dispatch.issueId, { description });
+  if (updated === false) throw new Error("Linear rejected the QA Instructions update");
+  issue.description = description;
+  await sessionThought(
+    ctx,
+    dispatch,
+    `## ✅ QA Instructions added\n\nThe ticket body now ends with ${qa.split("\n").filter((line) => /^- \[ \]/.test(line)).length} categorized QA checks.`,
+  );
+}
+
 interface TransitionResult {
   success: boolean;
   stateName?: string;
   reason?: string;
+  delegateHandoff?: {
+    fromOwner: string;
+    toOwner: string;
+    delegateId: string;
+  };
 }
 
 async function transitionToTarget(
@@ -1526,6 +2343,7 @@ async function transitionToTarget(
   issue: OrchIssue,
   targetConfig: StatePlan["onSuccess"],
   outcome: "success" | "failure",
+  options: { requireQaInstructions?: boolean; emitActivity?: boolean } = {},
 ): Promise<TransitionResult> {
   if (!targetConfig) return { success: true };
   if (!moveTicketOnFinish(ctx.pluginConfig)) {
@@ -1543,14 +2361,89 @@ async function transitionToTarget(
       ctx.api.logger.warn(`[orchestrator] ${issue.identifier} ${reason}`);
       return { success: false, reason };
     }
-    await ctx.linearApi.updateIssue(dispatch.issueId, { stateId: target.id });
-    await comment(
-      ctx,
-      dispatch,
-      `## ➡️ Moving to **${target.name}**\n\n${outcome === "success" ? "All phases passed." : "A gated phase requested changes."}`,
+    if (
+      outcome === "success" &&
+      options.requireQaInstructions &&
+      qaInstructionsEnabled(ctx.pluginConfig) &&
+      isCodeReviewState(target.name)
+    ) {
+      try {
+        await ensureQaInstructions(ctx, dispatch, issue);
+      } catch (err) {
+        const reason = `QA Instructions best-effort handoff failed: ${err instanceof Error ? err.message : String(err)}`;
+        ctx.api.logger.warn(`[orchestrator] ${issue.identifier} ${reason}`);
+        await sessionThought(
+          ctx,
+          dispatch,
+          `## ⚠️ QA Instructions need human attention\n\n${reason}. The implementation will still move to Code Review for human verification.`,
+        );
+      }
+    }
+    const updateInput: { stateId: string; delegateId?: string } = {
+      stateId: target.id,
+    };
+    const routing = delegateRoutingConfig(ctx.pluginConfig);
+    const selfOwner = routing.selfOwner?.trim();
+    const toOwner = resolveDelegateOwnerForState(
+      routing.stateOwners ?? {},
+      target.name,
     );
-    ctx.api.logger.info(`[orchestrator] ${issue.identifier} → ${target.name}`);
-    return { success: true, stateName: target.name };
+    const selfDelegateId = selfOwner ? routing.owners?.[selfOwner] : undefined;
+    const targetDelegateId = toOwner ? routing.owners?.[toOwner] : undefined;
+    const delegateHandoff =
+      routing.enabled &&
+      selfOwner &&
+      toOwner &&
+      toOwner !== selfOwner &&
+      selfDelegateId &&
+      targetDelegateId
+        ? {
+            fromOwner: selfOwner,
+            toOwner,
+            delegateId: targetDelegateId,
+          }
+        : undefined;
+
+    if (delegateHandoff) {
+      try {
+        const current = await ctx.linearApi.getIssueDetails(dispatch.issueId);
+        const currentDelegateId = current.delegate?.id;
+        if (currentDelegateId === selfDelegateId) {
+          updateInput.delegateId = targetDelegateId;
+        } else if (currentDelegateId !== targetDelegateId) {
+          ctx.api.logger.warn(
+            `[orchestrator] ${issue.identifier} did not overwrite delegate during ${selfOwner} → ${toOwner} handoff; current owner is ${currentDelegateId ?? "unassigned"}`,
+          );
+        }
+      } catch (err) {
+        ctx.api.logger.warn(
+          `[orchestrator] ${issue.identifier} could not verify delegate before ${selfOwner} → ${toOwner} handoff: ${err}`,
+        );
+      }
+    }
+
+    const updated = await ctx.linearApi.updateIssue(dispatch.issueId, updateInput);
+    if (updated === false) {
+      throw new Error(`Linear rejected transition to ${target.name}`);
+    }
+    if (options.emitActivity !== false) {
+      await sessionThought(
+        ctx,
+        dispatch,
+        `## ➡️ Moving to **${target.name}**\n\n${outcome === "success" ? "All phases passed." : "Changes were requested."}`,
+      );
+    }
+    ctx.api.logger.info(
+      `[orchestrator] ${issue.identifier} → ${target.name}` +
+        (updateInput.delegateId && delegateHandoff
+          ? ` with atomic ${delegateHandoff.fromOwner} → ${delegateHandoff.toOwner} delegate handoff`
+          : ""),
+    );
+    return {
+      success: true,
+      stateName: target.name,
+      delegateHandoff,
+    };
   } catch (err) {
     const reason = `state transition failed: ${String(err).slice(0, 300)}`;
     ctx.api.logger.warn(`[orchestrator] ${reason} for ${issue.identifier}`);
@@ -1563,6 +2456,7 @@ async function releaseDelegate(
   ctx: HookContext,
   dispatch: ActiveDispatch,
   plan: StatePlan,
+  transition?: TransitionResult,
 ): Promise<void> {
   if (!unassignSelfOnFinish(ctx.pluginConfig)) {
     ctx.api.logger.info(
@@ -1571,10 +2465,52 @@ async function releaseDelegate(
     return;
   }
   if (plan.clearDelegate === false) return;
+  if (transition?.delegateHandoff) {
+    ctx.api.logger.info(
+      `[orchestrator] ${dispatch.issueIdentifier} preserving ${transition.delegateHandoff.toOwner} delegation after workflow handoff`,
+    );
+    return;
+  }
   if (typeof ctx.linearApi.updateIssue !== "function") {
     ctx.api.logger.warn(`[orchestrator] Linear API cannot release delegate for ${dispatch.issueIdentifier}`);
     return;
   }
+
+  const routing = delegateRoutingConfig(ctx.pluginConfig);
+  const selfDelegateId = routing.selfOwner
+    ? routing.owners?.[routing.selfOwner]
+    : typeof ctx.linearApi.getViewerId === "function"
+      ? await ctx.linearApi.getViewerId().catch(() => null)
+      : null;
+  if (!selfDelegateId) {
+    ctx.api.logger.warn(
+      `[orchestrator] could not verify this profile's delegate id; preserving current delegate for ${dispatch.issueIdentifier}`,
+    );
+    return;
+  }
+
+  try {
+    const current = await ctx.linearApi.getIssueDetails(dispatch.issueId);
+    const currentDelegateId = current.delegate?.id;
+    if (!currentDelegateId) {
+      ctx.api.logger.info(
+        `[orchestrator] ${dispatch.issueIdentifier} delegate already released`,
+      );
+      return;
+    }
+    if (currentDelegateId !== selfDelegateId) {
+      ctx.api.logger.info(
+        `[orchestrator] ${dispatch.issueIdentifier} delegate changed during terminal cleanup; preserving ${currentDelegateId}`,
+      );
+      return;
+    }
+  } catch (err) {
+    ctx.api.logger.warn(
+      `[orchestrator] could not verify delegate ownership for ${dispatch.issueIdentifier}; preserving it: ${err}`,
+    );
+    return;
+  }
+
   await ctx.linearApi.updateIssue(dispatch.issueId, { delegateId: null }).catch((err) => {
     ctx.api.logger.warn(`[orchestrator] delegate release failed for ${dispatch.issueIdentifier}: ${err}`);
   });
@@ -1601,6 +2537,95 @@ async function archiveDispatch(
   });
 }
 
+/**
+ * Persist a reviewer-authored remediation contract before changing workflow
+ * state. The next In Progress AgentSession gives these findings to Apex and
+ * treats Apex's bounded routing as already approved.
+ * @param dispatch - active review dispatch
+ * @param label - failing review phase label(s)
+ * @param result - combined blocking verdict and findings
+ */
+function saveReviewRemediation(
+  dispatch: ActiveDispatch,
+  label: string,
+  result: PhaseResult,
+): void {
+  const findings = [
+    `Blocking review phase(s): ${label}`,
+    result.reason ? `Summary: ${result.reason}` : "",
+    result.details ? `\nComplete findings:\n${result.details.slice(-12_000)}` : "",
+  ].filter(Boolean).join("\n");
+  savePlanApproval({
+    issueId: dispatch.issueId,
+    issueIdentifier: dispatch.issueIdentifier,
+    agentSessionId: dispatch.agentSessionId,
+    sourceAgentSessionId: dispatch.agentSessionId,
+    status: "approved",
+    kind: "review-remediation",
+    reviewFindings: findings,
+    rounds: 0,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+/** Remove reviewer transport/pipeline boilerplate from the human-facing findings. */
+function conciseReviewFindings(output: string): string {
+  return output
+    .replace(/^#{1,6}\s+review:[^\n]+\n*/gim, "")
+    .replace(/\bPublished (?:a )?request-for-changes review\.\s*/gi, "")
+    .replace(/^\s*(?:REVIEW|SECURITY|QA):\s*fail\b\s*(?:—|-|:)?\s*/gim, "")
+    .replace(/\s*No files were changed\.\s*/gi, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Resolve a stable, human-facing reviewer name without exposing phase ids. */
+function reviewFailureRoleLabel(failure: ReviewFailure): string {
+  const reviewedBy = failure.result.review?.role.label;
+  if (reviewedBy) return reviewedBy;
+  const roleId = failure.label.split(":").at(-1) ?? "";
+  return resolveRole(roleId)?.label ?? "Reviewer";
+}
+
+/** Join markdown links naturally: one, two, or a comma-separated list. */
+function joinMarkdownLinks(links: string[]): string {
+  if (links.length < 2) return links[0] ?? "the pull request";
+  if (links.length === 2) return `${links[0]} and ${links[1]}`;
+  return `${links.slice(0, -1).join(", ")}, and ${links.at(-1)}`;
+}
+
+/** Render a concise code-review rejection without leaking pipeline phase names. */
+function formatReviewRejection(
+  dispatch: ActiveDispatch,
+  failures: ReviewFailure[],
+  transitionState?: string,
+): string {
+  const reviewerLabels = [...new Set(failures.map(reviewFailureRoleLabel))];
+  const reviewers = reviewerLabels.length === 0
+    ? "Reviewer"
+    : reviewerLabels.length === 1
+    ? reviewerLabels[0]
+    : joinMarkdownLinks(reviewerLabels);
+  const pullRequests = (dispatch.reviewPullRequests ?? []).map(
+    (pullRequest) => `[PR #${pullRequest.number}](${pullRequest.url})`,
+  );
+  const findings = failures.map((failure) => {
+    const body = conciseReviewFindings(
+      failure.result.details ?? failure.result.reason ?? "Changes were requested.",
+    );
+    return failures.length === 1
+      ? body
+      : `#### ${reviewFailureRoleLabel(failure)}\n\n${body}`;
+  }).filter(Boolean).join("\n\n");
+  return [
+    `## ${reviewers} rejected ${joinMarkdownLinks(pullRequests)}`,
+    findings ? `### Findings\n\n${findings}` : "",
+    transitionState
+      ? `The ticket was returned to **${transitionState}** for remediation.`
+      : "The ticket requires remediation before review can continue.",
+  ].filter(Boolean).join("\n\n");
+}
+
 /** Finish a gated workflow failure, preserving findings for the next delegation. */
 async function finishFailedPlan(
   ctx: HookContext,
@@ -1609,7 +2634,12 @@ async function finishFailedPlan(
   issue: OrchIssue,
   label: string,
   result: PhaseResult,
+  reviewRemediation: boolean = false,
+  reviewFailures: ReviewFailure[] = [],
 ): Promise<void> {
+  // Persist before the state mutation: with retained delegation, the In
+  // Progress webhook can create the remediation AgentSession immediately.
+  if (reviewRemediation) saveReviewRemediation(dispatch, label, result);
   let reason = result.reason ?? "phase failed";
   const transition = await transitionToTarget(
     ctx,
@@ -1617,6 +2647,7 @@ async function finishFailedPlan(
     issue,
     plan.onFailure ?? null,
     "failure",
+    { emitActivity: !reviewRemediation },
   );
   if (!transition.success && transition.reason) {
     reason = `${reason}\n\nWorkflow transition warning: ${transition.reason}`;
@@ -1624,14 +2655,19 @@ async function finishFailedPlan(
   const findings = result.details
     ? `\n\n## Review findings\n\n${result.details.slice(-8_000)}`
     : "";
-  await comment(
-    ctx,
-    dispatch,
-    `## ⛔ Blocked at ${label}\n\n${reason}${findings}\n\n` +
-      (transition.stateName
-        ? `The ticket was returned to **${transition.stateName}** for remediation.`
-        : "The ticket requires remediation before this workflow can continue."),
-  );
+  const reviewRejection = reviewRemediation
+    ? formatReviewRejection(dispatch, reviewFailures, transition.stateName)
+    : null;
+  if (!reviewRejection) {
+    await sessionThought(
+      ctx,
+      dispatch,
+      `## ⛔ Blocked at ${label}\n\n${reason}${findings}\n\n` +
+        (transition.stateName
+          ? `The ticket was returned to **${transition.stateName}** for remediation.`
+          : "The ticket requires remediation before this workflow can continue."),
+    );
+  }
   await ctx.notify("stuck", {
     identifier: dispatch.issueIdentifier,
     title: issue.title,
@@ -1644,12 +2680,13 @@ async function finishFailedPlan(
     ctx,
     dispatch,
     "response",
-    `⛔ Blocked at ${label}: ${reason}${findings}\n\n` +
-      (transition.stateName
-        ? `Moved to ${transition.stateName}. Delegate the coding agent again when you want remediation to start.`
-        : "Delegate the agent again when you want to retry."),
+    reviewRejection
+      ?? (`⛔ Blocked at ${label}: ${reason}${findings}\n\n` +
+        (transition.stateName
+          ? `Moved to ${transition.stateName}. Delegate the coding agent again when you want remediation to start.`
+          : "Delegate the agent again when you want to retry.")),
   );
-  await releaseDelegate(ctx, dispatch, plan);
+  await releaseDelegate(ctx, dispatch, plan, transition);
   await archiveDispatch(ctx, dispatch, "failed");
 }
 
@@ -1680,6 +2717,10 @@ export async function runStatePlan(
     description: details?.description,
     teamId: details?.team?.id,
   };
+  const planApproval = getPlanApproval(dispatch.issueId);
+  const reviewRemediation =
+    planApproval?.kind === "review-remediation" &&
+    planApproval.status === "approved";
 
   // A resumed turn deliberately clears the STOP flag while retaining the same
   // Linear session, OpenClaw session ids, repos, and container.
@@ -1696,21 +2737,13 @@ export async function runStatePlan(
   });
   ensureManifest(dispatch);
   setStatus(dispatch, options.resume ? "resuming" : "orchestrating");
-  emit(ctx, dispatch, {
-    type: "thought",
-    body: options.resume
-      ? `Resuming "${plan.stateLabel}" at phase ${startPhaseIndex + 1}/${plan.phases.length}`
-      : `Orchestrating "${plan.stateLabel}" — ${plan.phases.length} phase(s)`,
-  });
   ctx.api.logger.info(
     `[orchestrator] ${issue.identifier} plan=${plan.stateLabel} phases=${plan.phases.map((p) => phaseAgentId(p) ?? p.type).join(",")}`,
   );
 
-  // Native Linear agent-session plan checklist: phases as top-level rows, each
-  // specialist assignment nested under Implement with its own steps (populated
-  // in runImplementPhase). Rows flip to inProgress/completed/canceled as the
-  // pipeline runs — phases by the orchestrator, specialists by the subagent
-  // lifecycle hooks. Keyed by the ticket identifier so those hooks can reach it.
+  // Native Linear AgentSession checklist. Apex's checklist remains hidden until
+  // its LLM-authored specialist assignments have passed validation. Specialist
+  // rows then flip live through the native subagent lifecycle hooks.
   const sessionPlan = createSessionPlan(dispatch.issueIdentifier, {
     linearApi: ctx.linearApi,
     agentSessionId: dispatch.agentSessionId,
@@ -1722,9 +2755,8 @@ export async function runStatePlan(
   if (apexPhaseIndex >= 0) sessionPlan.configureApexOrchestration(apexPhaseIndex);
   // On resume, phases before the resume point already completed.
   for (let i = 0; i < startPhaseIndex; i++) sessionPlan.setPhaseStatus(i, "completed");
-  // Fresh plan-implement start: Apex hasn't produced the breakdown yet, so show
-  // a single placeholder ("preparing the plan…") instead of an empty tree until
-  // runImplementPhase reveals the real per-specialist plan.
+  // Before Apex has formulated the breakdown, flush is intentionally a no-op;
+  // the session must not expose an orchestrator-authored placeholder plan.
   await sessionPlan.flush();
   // A pause (STOP / plan-approval) keeps the plan for the resuming run; only a
   // terminal outcome disposes it.
@@ -1733,6 +2765,7 @@ export async function runStatePlan(
   try {
     const reviewFailures: Array<{ label: string; result: PhaseResult }> = [];
     const reviewRecords: ReviewRecord[] = [];
+    const publicationUrls: string[] = [];
     for (let phaseIndex = startPhaseIndex; phaseIndex < plan.phases.length; phaseIndex++) {
       const phase = plan.phases[phaseIndex];
       dispatch.phaseIndex = phaseIndex;
@@ -1774,7 +2807,29 @@ export async function runStatePlan(
         return;
       }
       if (result.review) reviewRecords.push(result.review);
+      if (result.publicationUrls?.length) publicationUrls.push(...result.publicationUrls);
       if (!result.success) {
+        if (result.awaitingExternal) {
+          sessionPlan.setPhaseStatus(phaseIndex, "pending");
+          await sessionPlan.flush();
+          const pausedAt = new Date().toISOString();
+          await updateDispatchProgress(
+            dispatch.issueIdentifier,
+            { status: "paused", phaseIndex, pausedAt },
+            ctx.configPath,
+          ).catch(() => {});
+          setStatus(dispatch, "waiting for PR checks");
+          if (dispatch.agentSessionId) {
+            await ctx.linearApi.emitActivity(dispatch.agentSessionId, {
+              type: "elicitation",
+              body:
+                `## ⏳ Waiting for required PR checks\n\n${result.details ?? result.reason}\n\n` +
+                "The ticket remains in Code Review. Reply **recheck** after the checks settle; no remediation was started.",
+            }).catch(() => {});
+          }
+          paused = true;
+          return;
+        }
         sessionPlan.setPhaseStatus(phaseIndex, "canceled");
         sessionPlan.setPhaseAssignmentsStatus(phaseIndex, "canceled");
         await sessionPlan.flush();
@@ -1789,10 +2844,10 @@ export async function runStatePlan(
           const combined: PhaseResult = {
             success: false,
             reason: reviewFailures
-              .map((failure) => `${failure.label}: ${failure.result.reason ?? "review failed"}`)
+              .map((failure) => failure.result.reason ?? "review failed")
               .join("; "),
             details: reviewFailures
-              .map((failure) => `### ${failure.label}\n\n${failure.result.details ?? failure.result.reason ?? "review failed"}`)
+              .map((failure) => failure.result.details ?? failure.result.reason ?? "review failed")
               .join("\n\n"),
           };
           await finishFailedPlan(
@@ -1802,6 +2857,8 @@ export async function runStatePlan(
             issue,
             reviewFailures.map((failure) => failure.label).join(" + "),
             combined,
+            true,
+            reviewFailures,
           );
           return;
         }
@@ -1822,10 +2879,10 @@ export async function runStatePlan(
         const combined: PhaseResult = {
           success: false,
           reason: reviewFailures
-            .map((failure) => `${failure.label}: ${failure.result.reason ?? "review failed"}`)
+            .map((failure) => failure.result.reason ?? "review failed")
             .join("; "),
           details: reviewFailures
-            .map((failure) => `### ${failure.label}\n\n${failure.result.details ?? failure.result.reason ?? "review failed"}`)
+            .map((failure) => failure.result.details ?? failure.result.reason ?? "review failed")
             .join("\n\n"),
         };
         await finishFailedPlan(
@@ -1835,6 +2892,8 @@ export async function runStatePlan(
           issue,
           reviewFailures.map((failure) => failure.label).join(" + "),
           combined,
+          true,
+          reviewFailures,
         );
         return;
       }
@@ -1844,12 +2903,38 @@ export async function runStatePlan(
       }
     }
 
+    if (plan.onSuccess && publicationUrls.length) {
+      const published = await waitForLinearPullRequestPublication(
+        ctx,
+        dispatch.issueId,
+        [...new Set(publicationUrls)],
+      );
+      if (!published) {
+        const reason =
+          "the pull request was created, but Linear did not confirm its attachment before the publication timeout";
+        ctx.api.logger.warn(`[orchestrator] ${issue.identifier} ${reason}; leaving ticket in place`);
+        setStatus(dispatch, "error");
+        await endSession(
+          ctx,
+          dispatch,
+          "error",
+          `Implementation passed and the PR was created, but ${reason}. The ticket was not moved.`,
+        );
+        await releaseDelegate(ctx, dispatch, plan);
+        await archiveDispatch(ctx, dispatch, "failed");
+        return;
+      }
+    }
+
     const transition = await transitionToTarget(
       ctx,
       dispatch,
       issue,
       plan.onSuccess,
       "success",
+      {
+        requireQaInstructions: plan.phases.some((phase) => phase.type === "plan-implement"),
+      },
     );
     if (!transition.success) {
       const reason = transition.reason ?? "workflow state transition failed";
@@ -1870,12 +2955,29 @@ export async function runStatePlan(
       ctx,
       dispatch,
       "response",
-      `✅ Completed "${plan.stateLabel}" — all phases passed.` +
-        (transition.stateName ? ` Moved to ${transition.stateName}.` : ""),
+      statePlanCompletionMessage(plan, {
+        reviewRemediation,
+        movedTo: transition.stateName,
+      }),
     );
-    await releaseDelegate(ctx, dispatch, plan);
+    await releaseDelegate(ctx, dispatch, plan, transition);
     await archiveDispatch(ctx, dispatch, "done");
   } catch (err) {
+    if (isCancelled(dispatch.issueId)) {
+      const phaseIndex = dispatch.phaseIndex ?? startPhaseIndex;
+      setStatus(dispatch, "cancelled");
+      await updateDispatchProgress(
+        dispatch.issueIdentifier,
+        { status: "paused", phaseIndex, pausedAt: new Date().toISOString() },
+        ctx.configPath,
+      ).catch((persistErr) => {
+        ctx.api.logger.warn(
+          `[orchestrator] could not preserve cancelled dispatch ${issue.identifier}: ${persistErr}`,
+        );
+      });
+      paused = true;
+      return;
+    }
     ctx.api.logger.error(`[orchestrator] ${issue.identifier} unexpected error: ${err}`);
     setStatus(dispatch, "error");
     await endSession(ctx, dispatch, "error", `The pipeline hit an unexpected error: ${String(err).slice(0, 400)}`);
@@ -1938,7 +3040,7 @@ async function runPhase(
       .filter(Boolean)
       .join("\n\n");
     const { success, output } = await runRole(ctx, dispatch, role, "product", productFocus, issue);
-    if (success) await comment(ctx, dispatch, `## 📄 ${role.label}\n\n${output.slice(0, 4000)}`);
+    if (success) await sessionThought(ctx, dispatch, `## 📄 ${role.label}\n\n${output.slice(0, 4000)}`);
     return { success };
   }
   return { success: false, reason: `unknown phase type "${(phase as PlanPhase).type}"` };

@@ -1,8 +1,7 @@
 /**
  * template.ts — Shared template renderer for {{key}} interpolation.
  *
- * Used by pipeline.ts and planner.ts to render prompt templates with
- * issue context variables.
+ * Used by planner and orchestrator prompts for context interpolation.
  */
 /**
  * Replaces all {{key}} occurrences in `template` with corresponding values

@@ -6,16 +6,24 @@
  * part of the doctor checks.
  *
  * Required event types:
+ *   - "AgentSessionEvent" — canonical agent mention/delegation work entry point
+ *   - "AppUserNotification" — assignment fallback when Linear omits a session
  *   - "Comment"  — user @mentions, follow-ups, feedback
  *   - "Issue"    — assignment, state changes, triage
- *
- * Excluded (noise):
- *   - "User", "Customer", "CustomerNeed" — never handled, generate log noise
+ *   - "Attachment" — late Intercom/Slack/support context attached to an issue
+ *   - "CustomerNeed" — late customer-request linkage from Linear Asks
  */
 import { LinearAgentApi } from "../api/linear-api.js";
 
-// The exact set of resource types our webhook handler processes.
-export const REQUIRED_RESOURCE_TYPES = ["Comment", "Issue"] as const;
+// The minimum set of resource types our webhook handler requires.
+export const REQUIRED_RESOURCE_TYPES = [
+  "AgentSessionEvent",
+  "AppUserNotification",
+  "Comment",
+  "Issue",
+  "Attachment",
+  "CustomerNeed",
+] as const;
 
 export const WEBHOOK_LABEL = "OpenClaw Integration";
 
@@ -53,11 +61,6 @@ export async function getWebhookStatus(
 
   for (const t of requiredTypes) {
     if (!currentTypes.has(t)) issues.push(`missing event type: ${t}`);
-  }
-
-  const noiseTypes = [...currentTypes].filter((t) => !requiredTypes.has(t));
-  if (noiseTypes.length > 0) {
-    issues.push(`unnecessary event types: ${noiseTypes.join(", ")}`);
   }
 
   return {
@@ -119,14 +122,14 @@ export async function provisionWebhook(
   const currentTypes = new Set(status.resourceTypes);
   const requiredTypes = new Set<string>(REQUIRED_RESOURCE_TYPES);
   const typesNeedUpdate =
-    [...requiredTypes].some((t) => !currentTypes.has(t)) ||
-    [...currentTypes].some((t) => !requiredTypes.has(t));
+    [...requiredTypes].some((t) => !currentTypes.has(t));
 
   if (typesNeedUpdate) {
-    update.resourceTypes = [...REQUIRED_RESOURCE_TYPES];
-    const removed = [...currentTypes].filter((t) => !requiredTypes.has(t));
+    update.resourceTypes = [...new Set([
+      ...status.resourceTypes,
+      ...REQUIRED_RESOURCE_TYPES,
+    ])];
     const added = [...requiredTypes].filter((t) => !currentTypes.has(t));
-    if (removed.length) changes.push(`removed event types: ${removed.join(", ")}`);
     if (added.length) changes.push(`added event types: ${added.join(", ")}`);
   }
 

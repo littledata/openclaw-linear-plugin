@@ -198,9 +198,10 @@ export function makeIssueUpdateWithAssignment(overrides?: Record<string, unknown
 export function makeAppUserNotification(overrides?: Record<string, unknown>) {
   return {
     type: "AppUserNotification",
-    action: "create",
-    data: {
-      type: "issueAssigned",
+    action: "issueAssignedToYou",
+    appUserId: "viewer-1",
+    notification: {
+      type: "issueAssignedToYou",
       issue: {
         id: "issue-1",
         identifier: "ENG-123",

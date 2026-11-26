@@ -17,7 +17,14 @@
 import { existsSync, mkdirSync, readFileSync, appendFileSync, writeFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
-import type { AuditVerdict } from "./pipeline.js";
+
+/** Historical audit artifact shape retained when summarizing existing runs. */
+interface LegacyAuditVerdict {
+  pass: boolean;
+  criteria: string[];
+  gaps: string[];
+  testResults: string;
+}
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -143,12 +150,6 @@ export function savePlan(worktreePath: string, plan: string): void {
   writeFileSync(join(dir, "plan.md"), plan, "utf-8");
 }
 
-/** Save audit verdict for a given attempt. */
-export function saveAuditVerdict(worktreePath: string, attempt: number, verdict: AuditVerdict): void {
-  const dir = ensureClawDir(worktreePath);
-  writeFileSync(join(dir, `audit-${attempt}.json`), JSON.stringify(verdict, null, 2) + "\n", "utf-8");
-}
-
 // ---------------------------------------------------------------------------
 // Interaction log
 // ---------------------------------------------------------------------------
@@ -210,7 +211,7 @@ export function buildSummaryFromArtifacts(worktreePath: string): string | null {
     // Audit verdict
     try {
       const raw = readFileSync(join(clawDir(worktreePath), `audit-${i}.json`), "utf-8");
-      const verdict = JSON.parse(raw) as AuditVerdict;
+      const verdict = JSON.parse(raw) as LegacyAuditVerdict;
       parts.push(`### Audit: ${verdict.pass ? "PASS" : "FAIL"}`);
       if (verdict.criteria.length) parts.push(`**Criteria:** ${verdict.criteria.join(", ")}`);
       if (verdict.gaps.length) parts.push(`**Gaps:** ${verdict.gaps.join(", ")}`);
@@ -321,21 +322,6 @@ export function readWorkerOutputs(worktreePath: string, maxAttempt: number): str
     }
   }
   return outputs;
-}
-
-/**
- * Read audit verdict artifacts for all attempts.
- */
-export function readAuditVerdicts(worktreePath: string, maxAttempt: number): string[] {
-  const verdicts: string[] = [];
-  for (let i = 0; i <= maxAttempt; i++) {
-    try {
-      verdicts.push(readFileSync(join(clawDir(worktreePath), `audit-${i}.json`), "utf-8"));
-    } catch {
-      verdicts.push("(not found)");
-    }
-  }
-  return verdicts;
 }
 
 /**

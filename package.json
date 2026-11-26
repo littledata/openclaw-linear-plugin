@@ -25,6 +25,7 @@
     "dist/",
     "src/",
     "agent-skills/",
+    "agent-prompts/",
     "openclaw.plugin.json",
     "prompts.yaml",
     "README.md"

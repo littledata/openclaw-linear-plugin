@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 
 // Mock node:fs so loadCodingConfig can be tested
 vi.mock("node:fs", () => ({
+  accessSync: vi.fn(),
+  constants: { X_OK: 1 },
   readFileSync: vi.fn(),
 }));
 
@@ -25,9 +27,14 @@ vi.mock("openclaw/plugin-sdk", () => ({
   jsonResult: vi.fn((v: unknown) => v),
 }));
 
-import { readFileSync } from "node:fs";
+import { accessSync, readFileSync } from "node:fs";
 import type { CodingToolsConfig } from "./code-tool.js";
-import { loadCodingConfig, resolveCodingBackend } from "./code-tool.js";
+import {
+  createCodeTools,
+  isCommandAvailable,
+  loadCodingConfig,
+  resolveCodingBackend,
+} from "./code-tool.js";
 
 // buildAliasMap and resolveAlias are not exported, so we test them indirectly
 // through the module's behaviour. However, for direct testing we can re-derive
@@ -66,9 +73,43 @@ function resolveAlias(
 }
 
 const mockedReadFileSync = vi.mocked(readFileSync);
+const mockedAccessSync = vi.mocked(accessSync);
 
 beforeEach(() => {
   vi.clearAllMocks();
+});
+
+describe("installed backend filtering", () => {
+  it("finds executable commands on PATH", () => {
+    mockedAccessSync.mockImplementation((candidate) => {
+      if (String(candidate) === "/opt/bin/codex") return;
+      throw new Error("ENOENT");
+    });
+
+    expect(isCommandAvailable("codex", "/usr/bin:/opt/bin")).toBe(true);
+    expect(isCommandAvailable("claude", "/usr/bin:/opt/bin")).toBe(false);
+  });
+
+  it("registers only installed coding CLI tools", () => {
+    mockedAccessSync.mockImplementation((candidate) => {
+      if (String(candidate).endsWith("/codex")) return;
+      throw new Error("ENOENT");
+    });
+    mockedReadFileSync.mockImplementation(() => {
+      throw new Error("ENOENT");
+    });
+    const api = {
+      logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+      pluginConfig: {},
+    } as any;
+
+    const tools = createCodeTools(api, { agentId: "main" });
+
+    expect(tools.map((tool: any) => tool.name)).toEqual(["cli_codex"]);
+    expect(api.logger.info).toHaveBeenCalledWith(
+      expect.stringContaining("unavailable omitted: cli_claude, cli_gemini"),
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------

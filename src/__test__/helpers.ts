@@ -10,7 +10,7 @@ import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
-import type { HookContext } from "../pipeline/pipeline.js";
+import type { HookContext } from "../pipeline/hook-context.js";
 import type { NotifyFn } from "../infra/notify.js";
 
 // ---------------------------------------------------------------------------

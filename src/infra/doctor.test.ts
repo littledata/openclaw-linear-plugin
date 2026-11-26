@@ -29,19 +29,14 @@ vi.mock("../pipeline/dispatch-state.js", () => ({
   pruneCompleted: vi.fn(async () => 0),
 }));
 
-vi.mock("../pipeline/pipeline.js", () => ({
-  loadPrompts: vi.fn(() => ({
-    worker: {
-      system: "You are a worker",
-      task: "Fix {{identifier}} {{title}} {{description}} in {{worktreePath}}",
-    },
-    audit: {
-      system: "You are an auditor",
-      task: "Audit {{identifier}} {{title}} {{description}} in {{worktreePath}}",
-    },
-    rework: { addendum: "Fix these gaps: {{gaps}}" },
+vi.mock("../pipeline/prompt-config.js", () => ({
+  loadPlannerPrompts: vi.fn(() => ({
+    system: "You are a planner",
+    interview: "Interview {{projectName}} using {{userMessage}}",
+    audit_prompt: "Audit {{projectName}}",
+    welcome: "Welcome to {{projectName}}",
+    review: "Review {{projectName}} with {{crossModelFeedback}}",
   })),
-  clearPromptCache: vi.fn(),
 }));
 
 vi.mock("./codex-worktree.js", () => ({
@@ -71,7 +66,14 @@ vi.mock("./webhook-provision.js", () => ({
     webhookId: "wh-test-1",
     changes: ["created new webhook"],
   })),
-  REQUIRED_RESOURCE_TYPES: ["Comment", "Issue"],
+  REQUIRED_RESOURCE_TYPES: [
+    "AgentSessionEvent",
+    "AppUserNotification",
+    "Comment",
+    "Issue",
+    "Attachment",
+    "CustomerNeed",
+  ],
 }));
 
 import {
@@ -91,7 +93,7 @@ import {
 
 import { resolveLinearToken } from "../api/linear-api.js";
 import { readDispatchState, listActiveDispatches, listStaleDispatches, pruneCompleted } from "../pipeline/dispatch-state.js";
-import { loadPrompts } from "../pipeline/pipeline.js";
+import { loadPlannerPrompts } from "../pipeline/prompt-config.js";
 import { listWorktrees } from "./codex-worktree.js";
 import { loadCodingConfig } from "../tools/code-tool.js";
 import { getWebhookStatus, provisionWebhook } from "./webhook-provision.js";
@@ -250,17 +252,18 @@ describe("checkFilesAndDirs", () => {
 
   it("reports valid prompts", async () => {
     const checks = await checkFilesAndDirs();
-    const promptCheck = checks.find((c) => c.label.includes("Prompts"));
+    const promptCheck = checks.find((c) => c.label.includes("Planner prompts"));
     expect(promptCheck?.severity).toBe("pass");
     expect(promptCheck?.label).toContain("5/5");
-    expect(promptCheck?.label).toContain("4/4");
   });
 
   it("reports prompt failures when sections missing", async () => {
-    vi.mocked(loadPrompts).mockReturnValueOnce({
-      worker: { system: "ok", task: "no vars here" },
-      audit: { system: "ok", task: "no vars here" },
-      rework: { addendum: "" },
+    vi.mocked(loadPlannerPrompts).mockReturnValueOnce({
+      system: "ok",
+      interview: "",
+      audit_prompt: "ok",
+      welcome: "ok",
+      review: "ok",
     } as any);
 
     const checks = await checkFilesAndDirs();
@@ -806,8 +809,8 @@ describe("checkFilesAndDirs — additional branches", () => {
     expect(stateCheck?.detail).toContain("JSON parse error");
   });
 
-  it("reports fail when loadPrompts throws", async () => {
-    vi.mocked(loadPrompts).mockImplementationOnce(() => { throw new Error("template file missing"); });
+  it("reports fail when loadPlannerPrompts throws", async () => {
+    vi.mocked(loadPlannerPrompts).mockImplementationOnce(() => { throw new Error("template file missing"); });
 
     const checks = await checkFilesAndDirs();
     const promptCheck = checks.find((c) => c.label.includes("Failed to load prompts"));
@@ -815,43 +818,21 @@ describe("checkFilesAndDirs — additional branches", () => {
     expect(promptCheck?.detail).toContain("template file missing");
   });
 
-  it("reports missing rework.addendum as prompt issue", async () => {
-    vi.mocked(loadPrompts).mockReturnValueOnce({
-      worker: {
-        system: "You are a worker",
-        task: "Fix {{identifier}} {{title}} {{description}} in {{worktreePath}}",
-      },
-      audit: {
-        system: "You are an auditor",
-        task: "Audit {{identifier}} {{title}} {{description}} in {{worktreePath}}",
-      },
-      rework: { addendum: "" }, // falsy — should count as missing
+  it("reports a missing planner section", async () => {
+    vi.mocked(loadPlannerPrompts).mockReturnValueOnce({
+      system: "You are a planner",
+      interview: "Interview {{projectName}}",
+      audit_prompt: "Audit {{projectName}}",
+      welcome: "Welcome",
+      review: "",
     } as any);
 
     const checks = await checkFilesAndDirs();
     const promptCheck = checks.find((c) => c.label.includes("Prompt issues"));
     expect(promptCheck?.severity).toBe("fail");
-    expect(promptCheck?.label).toContain("Missing rework.addendum");
+    expect(promptCheck?.label).toContain("Missing planner.review");
   });
 
-  it("reports when variable missing from audit.task but present in worker.task", async () => {
-    vi.mocked(loadPrompts).mockReturnValueOnce({
-      worker: {
-        system: "ok",
-        task: "Fix {{identifier}} {{title}} {{description}} in {{worktreePath}}",
-      },
-      audit: {
-        system: "ok",
-        task: "Audit the issue please", // missing all vars
-      },
-      rework: { addendum: "Fix these gaps: {{gaps}}" },
-    } as any);
-
-    const checks = await checkFilesAndDirs();
-    const promptCheck = checks.find((c) => c.label.includes("Prompt issues"));
-    expect(promptCheck?.severity).toBe("fail");
-    expect(promptCheck?.label).toContain("audit.task missing");
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1398,33 +1379,12 @@ describe("checkFilesAndDirs — lock file branches", () => {
 });
 
 // ---------------------------------------------------------------------------
-// checkFilesAndDirs — prompt variable edge cases
+// checkFilesAndDirs — prompt error edge cases
 // ---------------------------------------------------------------------------
 
-describe("checkFilesAndDirs — prompt variable edge cases", () => {
-  it("reports when variable missing from worker.task but present in audit.task", async () => {
-    vi.mocked(loadPrompts).mockReturnValueOnce({
-      worker: {
-        system: "ok",
-        task: "Do something", // missing all vars
-      },
-      audit: {
-        system: "ok",
-        task: "Audit {{identifier}} {{title}} {{description}} in {{worktreePath}}", // has all vars
-      },
-      rework: { addendum: "Fix these gaps: {{gaps}}" },
-    } as any);
-
-    const checks = await checkFilesAndDirs();
-    const promptCheck = checks.find((c) => c.label.includes("Prompt issues"));
-    expect(promptCheck?.severity).toBe("fail");
-    expect(promptCheck?.label).toContain("worker.task missing");
-    // Crucially, audit.task should NOT be missing
-    expect(promptCheck?.label).not.toContain("audit.task missing");
-  });
-
-  it("reports loadPrompts throwing non-Error value", async () => {
-    vi.mocked(loadPrompts).mockImplementationOnce(() => { throw "raw string error"; });
+describe("checkFilesAndDirs — prompt error edge cases", () => {
+  it("reports loadPlannerPrompts throwing non-Error value", async () => {
+    vi.mocked(loadPlannerPrompts).mockImplementationOnce(() => { throw "raw string error"; });
 
     const checks = await checkFilesAndDirs();
     const promptCheck = checks.find((c) => c.label.includes("Failed to load prompts"));

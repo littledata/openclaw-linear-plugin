@@ -11,7 +11,7 @@
  */
 import type { LinearAgentApi } from "../api/linear-api.js";
 import { readPlanningState, writePlanningState } from "./planning-state.js";
-import type { HookContext } from "./pipeline.js";
+import type { HookContext } from "./hook-context.js";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -263,16 +263,9 @@ export async function dispatchReadyIssues(
   const agentId = (pluginConfig?.defaultAgentId as string) ?? "default";
   for (const issue of toDispatch) {
     try {
-      // Use updateIssueExtended to assign the issue (triggers Issue.update webhook)
-      // But that would create a circular dispatch. Instead, we directly import
-      // and call the pipeline's spawnWorker with a freshly registered dispatch.
-      //
-      // For now, emit a dispatch event that the existing pipeline picks up.
-      // The simplest approach: use linearApi to assign the issue to the bot user,
-      // which triggers the normal webhook → handleDispatch flow.
-      //
-      // However, this is better handled by directly invoking the dispatch logic.
-      // We'll emit a log and let the dispatch-service pick these up on its next tick.
+      // Assignment triggers the normal webhook → state-plan dispatch flow. The
+      // actual assignment is intentionally owned by the caller/integration;
+      // this queue only reports which issue is ready next.
       api.logger.info(
         `DAG dispatch: ${issue.identifier} is ready for dispatch ` +
         `(deps satisfied: ${issue.dependsOn.join(", ") || "none"})`,

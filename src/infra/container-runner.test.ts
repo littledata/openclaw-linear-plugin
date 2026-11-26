@@ -3,15 +3,23 @@ import {
   containerNameForIssue,
   repoWorkdir,
   buildRunArgs,
+  containerEnvironmentArgs,
   buildCodexInner,
   GIT_STATUS_SCRIPT,
   OPEN_PR_SCRIPT,
+  RENAME_BRANCH_SCRIPT,
   parseContainerGitStatus,
   PROVISION_SCRIPT,
   CHECKOUT_PR_SCRIPT,
+  CHECKOUT_PR_REMEDIATION_SCRIPT,
+  READ_PR_REMEDIATION_CONTEXT_SCRIPT,
   PUBLISH_PR_REVIEW_SCRIPT,
   PROVISION_GITHUB_REPO_SCRIPT,
   checkoutPullRequestInContainer,
+  checkoutPullRequestForRemediationInContainer,
+  readPullRequestRemediationContextInContainer,
+  resolveReviewerThreadsInContainer,
+  reviewerOwnedUnresolvedThreadIds,
   publishPullRequestReviewInContainer,
   parseContainerRows,
   selectExpired,
@@ -34,6 +42,50 @@ describe("containerNameForIssue", () => {
 describe("repoWorkdir", () => {
   it("maps a repo name to its in-container path", () => {
     expect(repoWorkdir("ld-shopify")).toBe("/work/ld-shopify");
+  });
+});
+
+describe("containerEnvironmentArgs", () => {
+  it("passes allowlisted variables by name without copying the secret into argv", () => {
+    const previous = process.env.NPM_TOKEN;
+    process.env.NPM_TOKEN = "secret-value-that-must-not-enter-argv";
+    try {
+      const args = containerEnvironmentArgs({ containerEnvAllowlist: ["NPM_TOKEN"] });
+      expect(args).toEqual(["-e", "NPM_TOKEN"]);
+      expect(args.join(" ")).not.toContain(process.env.NPM_TOKEN);
+    } finally {
+      if (previous === undefined) delete process.env.NPM_TOKEN;
+      else process.env.NPM_TOKEN = previous;
+    }
+  });
+
+  it("fails clearly when an allowlisted variable is missing", () => {
+    const previous = process.env.OPENCLAW_TEST_MISSING_SECRET;
+    delete process.env.OPENCLAW_TEST_MISSING_SECRET;
+    try {
+      expect(() => containerEnvironmentArgs({
+        containerEnvAllowlist: ["OPENCLAW_TEST_MISSING_SECRET"],
+      })).toThrow("Missing required gateway environment variable");
+    } finally {
+      if (previous !== undefined) process.env.OPENCLAW_TEST_MISSING_SECRET = previous;
+    }
+  });
+
+  it("rejects values that are not environment variable names", () => {
+    expect(() => containerEnvironmentArgs({
+      containerEnvAllowlist: ["NPM_TOKEN=secret"],
+    })).toThrow("Invalid container environment variable name");
+  });
+});
+
+describe("RENAME_BRANCH_SCRIPT", () => {
+  it("uses environment-only values and GitHub's rename API", () => {
+    expect(RENAME_BRANCH_SCRIPT).toContain('git check-ref-format --branch "$NEW_BRANCH"');
+    expect(RENAME_BRANCH_SCRIPT).toContain("/rename");
+    expect(RENAME_BRANCH_SCRIPT).toContain('git branch -m "$NEW_BRANCH"');
+    expect(RENAME_BRANCH_SCRIPT).toContain("rollback_rename");
+    expect(RENAME_BRANCH_SCRIPT).toContain('git branch -m "$OLD_BRANCH"');
+    expect(RENAME_BRANCH_SCRIPT).not.toContain("git commit");
   });
 });
 
@@ -168,6 +220,54 @@ describe("CHECKOUT_PR_SCRIPT", () => {
       "https://github.com/attacker/ld-shopify/pull/10",
       10,
       { githubOwner: "littledata", repos: { "ld-shopify": "/repos/ld-shopify" } },
+    )).resolves.toMatchObject({ status: 2, stderr: expect.stringContaining("does not match") });
+  });
+});
+
+describe("PR remediation scripts", () => {
+  it("checks out the real writable PR head without discarding dirty work", () => {
+    expect(CHECKOUT_PR_REMEDIATION_SCRIPT).toContain("working tree has uncommitted changes");
+    expect(CHECKOUT_PR_REMEDIATION_SCRIPT).toContain("headRefName");
+    expect(CHECKOUT_PR_REMEDIATION_SCRIPT).toContain('checkout -B "$HEAD_BRANCH" FETCH_HEAD');
+    expect(CHECKOUT_PR_REMEDIATION_SCRIPT).toContain('printf "%s" "$HEAD_BRANCH"');
+  });
+
+  it("reads both the PR conversation and line-level review comments", () => {
+    expect(READ_PR_REMEDIATION_CONTEXT_SCRIPT).toContain('gh pr view "$PR_URL"');
+    expect(READ_PR_REMEDIATION_CONTEXT_SCRIPT).toContain('pulls/$PR_NUMBER/comments');
+  });
+
+  it("selects only unresolved threads opened by the authenticated reviewer", () => {
+    expect(reviewerOwnedUnresolvedThreadIds("lilreviewer[bot]", [
+      { id: "reviewer-open", isResolved: false, comments: { nodes: [{ author: { login: "lilreviewer" } }] } },
+      { id: "reviewer-resolved", isResolved: true, comments: { nodes: [{ author: { login: "lilreviewer[bot]" } }] } },
+      { id: "human-open", isResolved: false, comments: { nodes: [{ author: { login: "lageorgem" } }] } },
+      { id: "other-bot-open", isResolved: false, comments: { nodes: [{ author: { login: "dependabot[bot]" } }] } },
+    ])).toEqual(["reviewer-open"]);
+  });
+
+  it("rejects remediation operations outside the configured repository", async () => {
+    const config = { githubOwner: "littledata", repos: { "ld-shopify": "/repos/ld-shopify" } };
+    await expect(checkoutPullRequestForRemediationInContainer(
+      "openclaw-linear-CORE-1740",
+      "ld-shopify",
+      "https://github.com/attacker/ld-shopify/pull/10",
+      10,
+      config,
+    )).resolves.toMatchObject({ status: 2, stderr: expect.stringContaining("does not match") });
+    await expect(readPullRequestRemediationContextInContainer(
+      "openclaw-linear-CORE-1740",
+      "ld-shopify",
+      "https://github.com/attacker/ld-shopify/pull/10",
+      10,
+      config,
+    )).resolves.toMatchObject({ status: 2, stderr: expect.stringContaining("does not match") });
+    await expect(resolveReviewerThreadsInContainer(
+      "openclaw-linear-CORE-1740",
+      "ld-shopify",
+      "https://github.com/attacker/ld-shopify/pull/10",
+      10,
+      config,
     )).resolves.toMatchObject({ status: 2, stderr: expect.stringContaining("does not match") });
   });
 });

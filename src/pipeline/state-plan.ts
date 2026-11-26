@@ -6,8 +6,8 @@
  *
  *   Todo / In Progress  → Apex plans + routes implementers → they build →
  *                         Apex self-reviews → (on success) move to Code Review
- *   Code Review         → Warden + Apex code-review gate → (on success) move to QA,
- *                         or (on failure) return to In Progress
+ *   Code Review         → comprehensive Apex code-review gate → (on success) stay put
+ *                         for human review, or (on failure) return to In Progress
  *   QA                  → Proof QAs → (on success) move to Done
  *
  * Every mapping is overridable via plugin config `statePlans` (keyed by the
@@ -69,6 +69,10 @@ export interface SuccessTarget {
 export interface StatePlan {
   /** Human label for logs (the matched state / plan). */
   stateLabel: string;
+  /** User-facing lifecycle title, independent of the Linear state name/id. */
+  title?: string;
+  /** Optional user-facing title when this plan is repairing code-review findings. */
+  remediationTitle?: string;
   phases: PlanPhase[];
   /** Candidate next state after every phase passes. Null = don't move. */
   onSuccess: SuccessTarget | null;
@@ -95,30 +99,31 @@ export function isReviewOnlyPlan(plan: StatePlan | null | undefined): plan is St
 /** Todo / In Progress → build (Apex-led, in-session subagents) → Code Review. */
 const IMPLEMENT_PLAN: StatePlan = {
   stateLabel: "implement",
+  title: "implementation",
+  remediationTitle: "code review remediation",
   phases: [{ type: "plan-implement", agentId: "apex", kind: "plan-implement" }],
-  onSuccess: { names: ["In Review", "Code Review", "Review"], type: "started" },
-  onFailure: { names: ["In Progress", "Doing"], type: "started" },
+  onSuccess: { names: ["In Review", "Code Review", "Review"] },
+  onFailure: { names: ["In Progress", "Doing"] },
   clearDelegate: true,
 };
 
-/** Code Review → lead review (apex-reviewer) + security review (warden) gate → QA. */
+/** Code Review → one comprehensive Apex review, then remain for human review. */
 const CODE_REVIEW_PLAN: StatePlan = {
   stateLabel: "code-review",
-  phases: [
-    { type: "review", agentId: "apex-reviewer", kind: "review", gate: true },
-    { type: "review", agentId: "warden", kind: "review", gate: true },
-  ],
-  onSuccess: { names: ["QA", "Testing", "In QA", "Ready for QA"], type: "started" },
-  onFailure: { names: ["In Progress", "Doing"], type: "started" },
+  title: "code review",
+  phases: [{ type: "review", agentId: "apex-reviewer", kind: "review", gate: true }],
+  onSuccess: null,
+  onFailure: { names: ["In Progress", "Doing"] },
   clearDelegate: true,
 };
 
 /** QA → Proof QA gate → Done. */
 const QA_PLAN: StatePlan = {
   stateLabel: "qa",
+  title: "QA",
   phases: [{ type: "review", agentId: "proof", kind: "qa", gate: true }],
   onSuccess: { names: ["Done", "Merged", "Complete", "Completed"], type: "completed" },
-  onFailure: { names: ["In Review", "Code Review", "Review"], type: "started" },
+  onFailure: { names: ["In Review", "Code Review", "Review"] },
   clearDelegate: true,
 };
 
@@ -137,9 +142,15 @@ const MATCHERS: Array<{ test: (s: WorkflowState) => boolean; plan: StatePlan }> 
     plan: CODE_REVIEW_PLAN,
   },
   {
+    // Linear uses `started` for every active workflow state, including
+    // post-review states such as "Ready to deploy". Route implementation by
+    // explicit coding-state names (or the dedicated `unstarted` type) so a
+    // retained delegate cannot accidentally reopen implementation after the
+    // review gate has passed.
     test: (s) =>
-      /todo|to do|in progress|doing|selected|ready|triage|backlog/i.test(s.name) ||
-      ["unstarted", "started", "triage"].includes(s.type),
+      /^(todo|to do|in progress|doing|in development|development|selected(?: for development)?|ready(?: for development)?)$/i.test(
+        s.name.trim(),
+      ) || s.type === "unstarted",
     plan: IMPLEMENT_PLAN,
   },
 ];
@@ -216,11 +227,73 @@ function parseConfigPlan(raw: unknown, label: string): StatePlan | null {
   };
   return {
     stateLabel: label,
+    title: typeof o.title === "string" && o.title.trim() ? o.title.trim() : undefined,
+    remediationTitle:
+      typeof o.remediationTitle === "string" && o.remediationTitle.trim()
+        ? o.remediationTitle.trim()
+        : undefined,
     phases,
     onSuccess: normalizeTarget(o.onSuccess),
     onFailure: normalizeTarget(o.onFailure),
     clearDelegate: o.clearDelegate !== false,
   };
+}
+
+/**
+ * Resolve the concise title shown in AgentSession lifecycle activities.
+ * `stateLabel` remains the stable log/routing identifier and is only humanized
+ * as a compatibility fallback for configured plans without a title.
+ * @param plan - resolved state plan
+ * @param reviewRemediation - whether the implementation is repairing review findings
+ * @returns configured or derived user-facing title
+ */
+export function statePlanTitle(
+  plan: StatePlan,
+  reviewRemediation = false,
+): string {
+  if (reviewRemediation && plan.remediationTitle?.trim()) {
+    return plan.remediationTitle.trim();
+  }
+  if (plan.title?.trim()) return plan.title.trim();
+  return plan.stateLabel
+    .replace(/\s*\([^)]*\)\s*$/, "")
+    .replace(/[-_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Format the stage-start activity shown in a Linear AgentSession.
+ * @param plan - resolved state plan
+ * @param identifier - Linear issue identifier
+ * @param options - remediation flag and optional linked-PR count
+ * @returns concise start message
+ */
+export function statePlanStartMessage(
+  plan: StatePlan,
+  identifier: string,
+  options: { reviewRemediation?: boolean; linkedPullRequests?: number } = {},
+): string {
+  const title = statePlanTitle(plan, options.reviewRemediation === true);
+  const pullRequests = options.linkedPullRequests;
+  return `Starting ${title} for ${identifier}` +
+    (typeof pullRequests === "number" ? ` against ${pullRequests} linked PR(s)` : "") +
+    ".";
+}
+
+/**
+ * Format the successful terminal activity shown in a Linear AgentSession.
+ * @param plan - resolved state plan
+ * @param options - remediation flag and optional destination state name
+ * @returns concise completion message
+ */
+export function statePlanCompletionMessage(
+  plan: StatePlan,
+  options: { reviewRemediation?: boolean; movedTo?: string | null } = {},
+): string {
+  const title = statePlanTitle(plan, options.reviewRemediation === true);
+  return `Completed ${title} - all phases passed.` +
+    (options.movedTo ? ` Moved to ${options.movedTo}.` : "");
 }
 
 // ---------------------------------------------------------------------------
@@ -293,9 +366,4 @@ export function resolveTargetState(
     if (hit) return { id: hit.id, name: hit.name };
   }
   return null;
-}
-
-/** Orchestration mode from config: "single" (default worker) or "stateplan". */
-export function orchestrationMode(pluginConfig?: Record<string, unknown>): "single" | "stateplan" {
-  return pluginConfig?.orchestrationMode === "stateplan" ? "stateplan" : "single";
 }

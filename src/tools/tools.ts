@@ -3,11 +3,12 @@ import { createCodeTools } from "./code-tool.js";
 import { createLinearIssuesTool } from "./linear-issues-tool.js";
 import { createSteeringTools } from "./steering-tools.js";
 import { createContainerTools } from "./container-tools.js";
+import { createCodingSessionsTool } from "./coding-sessions-tool.js";
 
 export function createLinearTools(api: OpenClawPluginApi, ctx: Record<string, unknown>): any[] {
   const pluginConfig = (api as any).pluginConfig as Record<string, unknown> | undefined;
 
-  // Per-backend coding CLI tools: cli_codex, cli_claude, cli_gemini
+  // Register only coding CLI backends installed on this gateway.
   const codeTools: AnyAgentTool[] = [];
   try {
     codeTools.push(...createCodeTools(api, ctx));
@@ -21,6 +22,11 @@ export function createLinearTools(api: OpenClawPluginApi, ctx: Record<string, un
     linearIssuesTools.push(createLinearIssuesTool(api));
   } catch (err) {
     api.logger.warn(`linear_issues tool not available: ${err}`);
+  }
+  try {
+    linearIssuesTools.push(createCodingSessionsTool(api, ctx as any));
+  } catch (err) {
+    api.logger.warn(`coding_sessions tool not available: ${err}`);
   }
 
   // Per-ticket container sandbox tools (write-isolated code changes + running).

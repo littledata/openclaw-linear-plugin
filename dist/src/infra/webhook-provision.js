@@ -1,5 +1,12 @@
-// The exact set of resource types our webhook handler processes.
-export const REQUIRED_RESOURCE_TYPES = ["Comment", "Issue"];
+// The minimum set of resource types our webhook handler requires.
+export const REQUIRED_RESOURCE_TYPES = [
+    "AgentSessionEvent",
+    "AppUserNotification",
+    "Comment",
+    "Issue",
+    "Attachment",
+    "CustomerNeed",
+];
 export const WEBHOOK_LABEL = "OpenClaw Integration";
 /**
  * Inspect all webhooks and find the one(s) matching our URL pattern.
@@ -17,10 +24,6 @@ export async function getWebhookStatus(linearApi, webhookUrl) {
     for (const t of requiredTypes) {
         if (!currentTypes.has(t))
             issues.push(`missing event type: ${t}`);
-    }
-    const noiseTypes = [...currentTypes].filter((t) => !requiredTypes.has(t));
-    if (noiseTypes.length > 0) {
-        issues.push(`unnecessary event types: ${noiseTypes.join(", ")}`);
     }
     return {
         id: ours.id,
@@ -66,14 +69,13 @@ export async function provisionWebhook(linearApi, webhookUrl, opts) {
     // Fix resource types
     const currentTypes = new Set(status.resourceTypes);
     const requiredTypes = new Set(REQUIRED_RESOURCE_TYPES);
-    const typesNeedUpdate = [...requiredTypes].some((t) => !currentTypes.has(t)) ||
-        [...currentTypes].some((t) => !requiredTypes.has(t));
+    const typesNeedUpdate = [...requiredTypes].some((t) => !currentTypes.has(t));
     if (typesNeedUpdate) {
-        update.resourceTypes = [...REQUIRED_RESOURCE_TYPES];
-        const removed = [...currentTypes].filter((t) => !requiredTypes.has(t));
+        update.resourceTypes = [...new Set([
+                ...status.resourceTypes,
+                ...REQUIRED_RESOURCE_TYPES,
+            ])];
         const added = [...requiredTypes].filter((t) => !currentTypes.has(t));
-        if (removed.length)
-            changes.push(`removed event types: ${removed.join(", ")}`);
         if (added.length)
             changes.push(`added event types: ${added.join(", ")}`);
     }

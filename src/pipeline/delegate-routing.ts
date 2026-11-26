@@ -8,6 +8,8 @@ export interface DelegateRoutingConfig {
   owners?: Record<string, string>;
   /** Linear workflow-state name to logical owner. Matching is case-insensitive. */
   stateOwners?: Record<string, string>;
+  /** States where this profile may claim an issue that has no delegate. */
+  selfDelegateStates?: string[];
 }
 
 export interface DelegateRoutingIssue {
@@ -25,6 +27,7 @@ export interface DelegateRoutingApi {
 
 export type DelegateRoutingResult =
   | { action: "disabled" | "ignored" | "unchanged" }
+  | { action: "self-delegated"; owner: string; delegateId: string; state: string }
   | { action: "transferred"; fromOwner: string; toOwner: string; delegateId: string; state: string };
 
 /** Read the routing block from plugin configuration. */
@@ -32,15 +35,33 @@ export function delegateRoutingConfig(cfg?: Record<string, unknown>): DelegateRo
   return (cfg?.delegateRouting as DelegateRoutingConfig | undefined) ?? {};
 }
 
-function lookupOwner(stateOwners: Record<string, string>, state: string): string | undefined {
+/**
+ * Resolve the logical delegate owner configured for a Linear workflow state.
+ * State matching is case-insensitive so profiles can share one policy even
+ * when teams use slightly different capitalization.
+ * @param stateOwners - workflow-state name to logical owner mapping
+ * @param state - current Linear workflow-state name
+ * @returns the configured logical owner, when one exists
+ */
+export function resolveDelegateOwnerForState(
+  stateOwners: Record<string, string>,
+  state: string,
+): string | undefined {
   const wanted = state.trim().toLocaleLowerCase();
   return Object.entries(stateOwners).find(([name]) => name.trim().toLocaleLowerCase() === wanted)?.[1];
 }
 
+function includesState(states: string[], state: string): boolean {
+  const wanted = state.trim().toLocaleLowerCase();
+  return states.some((name) => name.trim().toLocaleLowerCase() === wanted);
+}
+
 /**
  * Transfer a ticket from this profile to the configured owner for its current
- * workflow state. Only a ticket currently delegated to this profile is
- * eligible; unassigned, human-owned, and peer-owned tickets are untouched.
+ * workflow state. A ticket currently delegated to this profile can be handed
+ * off. An un-delegated ticket can be claimed only when its state is explicitly
+ * listed in `selfDelegateStates` and this profile owns that state. Human- and
+ * peer-delegated tickets are untouched.
  * @param config - routing configuration shared by the cooperating profiles
  * @param issue - issue fields present in the webhook
  * @param linearApi - minimal Linear API surface used for enrichment and transfer
@@ -69,10 +90,30 @@ export async function routeDelegateForState(
     state = current.state?.name ?? undefined;
   }
 
-  if (currentDelegateId !== selfDelegateId || !state) return { action: "ignored" };
-  const toOwner = lookupOwner(stateOwners, state);
+  if (!state) return { action: "ignored" };
+  const toOwner = resolveDelegateOwnerForState(stateOwners, state);
   const targetDelegateId = toOwner ? owners[toOwner] : undefined;
-  if (!toOwner || !targetDelegateId || targetDelegateId === currentDelegateId) {
+  if (!toOwner || !targetDelegateId) return { action: "unchanged" };
+
+  if (!currentDelegateId) {
+    if (
+      toOwner !== selfOwner ||
+      !includesState(config.selfDelegateStates ?? [], state)
+    ) {
+      return { action: "ignored" };
+    }
+
+    await linearApi.updateIssue(issue.id, { delegateId: selfDelegateId });
+    return {
+      action: "self-delegated",
+      owner: selfOwner,
+      delegateId: selfDelegateId,
+      state,
+    };
+  }
+
+  if (currentDelegateId !== selfDelegateId) return { action: "ignored" };
+  if (targetDelegateId === currentDelegateId) {
     return { action: "unchanged" };
   }
 

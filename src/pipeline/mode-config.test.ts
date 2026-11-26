@@ -3,9 +3,18 @@ import {
   codingEnabled,
   conversationalEnabled,
   conversationalConfig,
+  conversationalExtraToolsDeny,
+  conversationalHandoffPath,
+  conversationalHostRuntimeEnabled,
   conversationalCommentReply,
+  conversationalRedirectOwner,
+  conversationalRole,
   triageConfig,
+  triageClearDelegateOnFinish,
+  triageContextSettleMs,
   triageEnabled,
+  triageStateEnabled,
+  triageSlackMirrorEnabled,
 } from "./mode-config.js";
 
 describe("mode-config", () => {
@@ -41,6 +50,26 @@ describe("mode-config", () => {
     expect(conversationalCommentReply(undefined)).toBe(false);
     expect(conversationalCommentReply({ conversational: { commentReply: false } })).toBe(false);
     expect(conversationalCommentReply({ conversational: { commentReply: true } })).toBe(true);
+    expect(conversationalHostRuntimeEnabled(undefined)).toBe(false);
+    expect(conversationalHostRuntimeEnabled({ conversational: { allowHostRuntime: false } })).toBe(false);
+    expect(conversationalHostRuntimeEnabled({ conversational: { allowHostRuntime: true } })).toBe(true);
+  });
+
+  it("exposes the cross-profile responsibility boundary", () => {
+    const cfg = {
+      conversational: {
+        role: "development",
+        redirectOwners: { company: "triage", development: "delivery" },
+        handoffPath: "/tmp/profile-handoffs.json",
+        extraToolsDeny: ["container_exec", "container_exec", ""],
+      },
+    };
+    expect(conversationalRole(cfg)).toBe("development");
+    expect(conversationalRedirectOwner(cfg, "company")).toBe("triage");
+    expect(conversationalRedirectOwner(cfg, "development")).toBe("delivery");
+    expect(conversationalHandoffPath(cfg)).toBe("/tmp/profile-handoffs.json");
+    expect(conversationalExtraToolsDeny(cfg)).toEqual(["container_exec"]);
+    expect(conversationalRole({ conversational: { role: "unknown" } })).toBeUndefined();
   });
 
   it("keeps triage opt-in and exposes its agent", () => {
@@ -48,5 +77,19 @@ describe("mode-config", () => {
     expect(triageEnabled({ triage: { enabled: false } })).toBe(false);
     expect(triageEnabled({ triage: { enabled: true, agentId: "sift" } })).toBe(true);
     expect(triageConfig({ triage: { agentId: "sift" } }).agentId).toBe("sift");
+    expect(triageContextSettleMs(undefined)).toBe(5_000);
+    expect(triageContextSettleMs({ triage: { contextSettleMs: -1 } })).toBe(0);
+    expect(triageContextSettleMs({ triage: { contextSettleMs: 60_000 } })).toBe(60_000);
+    expect(triageContextSettleMs({ triage: { contextSettleMs: 120_000 } })).toBe(60_000);
+    expect(triageSlackMirrorEnabled(undefined)).toBe(false);
+    expect(triageSlackMirrorEnabled({ triage: { mirrorToSyncedSlackThread: true } })).toBe(true);
+    expect(triageClearDelegateOnFinish(undefined)).toBe(true);
+    expect(triageClearDelegateOnFinish({ triage: { clearDelegateOnFinish: true } })).toBe(true);
+    expect(triageClearDelegateOnFinish({ triage: { clearDelegateOnFinish: false } })).toBe(false);
+    expect(triageStateEnabled(undefined, "Triage")).toBe(true);
+    expect(triageStateEnabled(undefined, "triage")).toBe(true);
+    expect(triageStateEnabled(undefined, "To do")).toBe(false);
+    expect(triageStateEnabled({ triage: { stateNames: ["Intake"] } }, "Intake")).toBe(true);
+    expect(triageStateEnabled({ triage: { stateNames: ["Intake"] } }, "Triage")).toBe(false);
   });
 });

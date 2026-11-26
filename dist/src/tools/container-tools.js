@@ -18,11 +18,16 @@ import { getContainerRecord, touchContainer } from "../infra/container-registry.
 import { hydrateGitHubRepositoryCatalog } from "../infra/github-repository-catalog.js";
 import { ensureContainerAlive, execInContainer, execAuthenticatedInContainer, writeFileToContainer, readFileFromContainer, codeSearchInContainer, containerGitStatus, cloneRepo, repoWorkdir, WORK_ROOT, } from "../infra/container-runner.js";
 /** Cap tool output so a runaway command can't flood the agent's context. */
-const MAX_OUTPUT = 24_000;
+const MAX_OUTPUT = 12_000;
 function clip(s) {
     if (s.length <= MAX_OUTPUT)
         return s;
     return `…(${s.length - MAX_OUTPUT} chars truncated)…\n${s.slice(-MAX_OUTPUT)}`;
+}
+function clipTo(s, limit) {
+    if (s.length <= limit)
+        return s;
+    return `…(${s.length - limit} chars truncated)…\n${s.slice(-limit)}`;
 }
 /**
  * Resolve the container for the active issue, spawning/reviving it as needed.
@@ -97,7 +102,7 @@ export function createContainerTools(api, rawCtx) {
             api.logger.info(`container_exec [${c.identifier}] ${cwd}$ ${command.slice(0, 200)}`);
             const r = c.pluginConfig?.repositorySource === "github-app"
                 ? await execAuthenticatedInContainer(githubRoleForAgent(ctx.agentId), c.containerName, c.repos, command, cwd, timeoutMs, c.pluginConfig)
-                : execInContainer(c.containerName, command, cwd, timeoutMs);
+                : execInContainer(c.containerName, command, cwd, timeoutMs, c.pluginConfig);
             return jsonResult({
                 success: r.exitCode === 0,
                 exitCode: r.exitCode,
@@ -203,6 +208,127 @@ export function createContainerTools(api, rawCtx) {
             return jsonResult({ success: true, repos: status });
         },
     };
+    const snapshotTool = {
+        name: "container_snapshot",
+        label: "Container: repository snapshot",
+        description: "Collect the initial repository context in ONE call: branch/status, recent commits, declared package " +
+            "manager, repository instruction files, and matching pull-request/check state. Use this once before " +
+            "planning or implementation instead of serial git status/log/gh discovery calls.",
+        promptSnippet: "container_snapshot — one-call repository, instructions, PR, and check context",
+        parameters: { type: "object", properties: {}, required: [] },
+        execute: async () => {
+            const c = await resolveContainer(api, ctx);
+            if ("error" in c)
+                return jsonResult({ success: false, error: c.error });
+            const command = [
+                "set +e",
+                "printf '%s\\n' '## Git'",
+                "git status --short --branch",
+                "git log -5 --oneline --decorate",
+                "printf '%s\\n' '## Package manager'",
+                "node -e 'try { const p=require(\"./package.json\"); console.log(p.packageManager || (require(\"fs\").existsSync(\"yarn.lock\") ? \"yarn (lockfile)\" : require(\"fs\").existsSync(\"pnpm-lock.yaml\") ? \"pnpm (lockfile)\" : \"npm\")); } catch { console.log(\"not declared\"); }'",
+                "printf '%s\\n' '## Repository instructions'",
+                "find . -name AGENTS.md -not -path './.git/*' -not -path './node_modules/*' -print | sort | head -20",
+                "printf '%s\\n' '## Pull requests and checks'",
+                "branch=$(git branch --show-current)",
+                "gh pr list --head \"$branch\" --state all --json number,title,state,url,baseRefName,headRefName,reviewDecision,statusCheckRollup --jq '.[] | {number,title,state,url,base:.baseRefName,head:.headRefName,reviewDecision,checks:[.statusCheckRollup[]? | {name:(.name // .context),status:(.conclusion // .state // .status)}]}' 2>&1 || true",
+            ].join("\n");
+            const repos = await Promise.all(c.repos.map(async (repo) => {
+                try {
+                    const result = c.pluginConfig?.repositorySource === "github-app"
+                        ? await execAuthenticatedInContainer(githubRoleForAgent(ctx.agentId), c.containerName, c.repos, command, repoWorkdir(repo), 120_000, c.pluginConfig)
+                        : await Promise.resolve(execInContainer(c.containerName, command, repoWorkdir(repo), 120_000, c.pluginConfig));
+                    return {
+                        repo,
+                        success: result.exitCode === 0,
+                        output: clipTo([result.stdout, result.stderr].filter(Boolean).join("\n"), 5_000),
+                    };
+                }
+                catch (error) {
+                    return { repo, success: false, error: String(error).slice(0, 500) };
+                }
+            }));
+            return jsonResult({ success: repos.every((repo) => repo.success), identifier: c.identifier, repos });
+        },
+    };
+    const validateTool = {
+        name: "container_validate",
+        label: "Container: validate changes",
+        description: "Run up to four independent verification commands inside one repo, with at most two commands in " +
+            "parallel. Use once after the final edit for focused tests, lint, typecheck, or build. Do not use it " +
+            "for installs, edits, deploys, commits, or pushes.",
+        promptSnippet: "container_validate — bounded parallel test/lint/typecheck/build verification",
+        parameters: {
+            type: "object",
+            properties: {
+                repo: { type: "string", description: "Repo name (defaults to the ticket's primary repo)." },
+                commands: {
+                    type: "array",
+                    minItems: 1,
+                    maxItems: 4,
+                    items: {
+                        type: "object",
+                        properties: {
+                            name: { type: "string", description: "Short result label, e.g. unit tests." },
+                            command: { type: "string", description: "One non-mutating verification command." },
+                            timeoutSec: { type: "number", description: "Command timeout in seconds (default 600)." },
+                        },
+                        required: ["name", "command"],
+                    },
+                },
+            },
+            required: ["commands"],
+        },
+        execute: async (_id, params) => {
+            const c = await resolveContainer(api, ctx);
+            if ("error" in c)
+                return jsonResult({ success: false, error: c.error });
+            const repo = params.repo || c.repos[0];
+            if (!repo || !c.repos.includes(repo)) {
+                return jsonResult({ success: false, error: `unknown repo: ${repo ?? "(none)"}` });
+            }
+            const commands = (params.commands ?? []).slice(0, 4);
+            if (!commands.length || commands.some((entry) => !entry.name || !entry.command)) {
+                return jsonResult({ success: false, error: "commands must contain name and command" });
+            }
+            const results = new Array(commands.length);
+            let cursor = 0;
+            const worker = async () => {
+                while (cursor < commands.length) {
+                    const index = cursor++;
+                    const entry = commands[index];
+                    const started = Date.now();
+                    const timeoutMs = Math.min(Math.max((entry.timeoutSec ?? 600) * 1000, 1_000), 3_600_000);
+                    try {
+                        const result = await Promise.resolve(execInContainer(c.containerName, entry.command, repoWorkdir(repo), timeoutMs, c.pluginConfig));
+                        results[index] = {
+                            name: entry.name,
+                            success: result.exitCode === 0,
+                            exitCode: result.exitCode,
+                            durationMs: Date.now() - started,
+                            stdout: clipTo(result.stdout, 2_000),
+                            stderr: clipTo(result.stderr, 2_000),
+                        };
+                    }
+                    catch (error) {
+                        results[index] = {
+                            name: entry.name,
+                            success: false,
+                            durationMs: Date.now() - started,
+                            error: String(error).slice(0, 1_000),
+                        };
+                    }
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(2, commands.length) }, () => worker()));
+            return jsonResult({
+                success: results.every((result) => result.success === true),
+                identifier: c.identifier,
+                repo,
+                results,
+            });
+        },
+    };
     const cloneTool = {
         name: "container_clone_repo",
         label: "Container: clone another repo",
@@ -265,5 +391,15 @@ export function createContainerTools(api, rawCtx) {
             return jsonResult({ success: r.exitCode === 0, results: clip(r.stdout), ...(r.exitCode !== 0 ? { error: clip(r.stderr) } : {}) });
         },
     };
-    return [execTool, writeTool, readTool, patchTool, statusTool, cloneTool, searchTool];
+    return [
+        execTool,
+        writeTool,
+        readTool,
+        patchTool,
+        statusTool,
+        snapshotTool,
+        validateTool,
+        cloneTool,
+        searchTool,
+    ];
 }

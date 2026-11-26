@@ -4,9 +4,15 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 // Mocks (vi.hoisted + vi.mock)
 // ---------------------------------------------------------------------------
 
-const { runAgentMock, loadRawPromptYamlMock } = vi.hoisted(() => ({
+const { runAgentMock, loadPlannerPromptsMock } = vi.hoisted(() => ({
   runAgentMock: vi.fn().mockResolvedValue({ success: true, output: "Mock planner response" }),
-  loadRawPromptYamlMock: vi.fn().mockReturnValue(null),
+  loadPlannerPromptsMock: vi.fn().mockReturnValue({
+    system: "You are a product planning specialist.",
+    interview: "Project: {{projectName}}\n{{planSnapshot}}\n{{userMessage}}",
+    audit_prompt: "Run audit_plan for {{projectName}}.",
+    welcome: "Entering planning mode for **{{projectName}}**.",
+    review: "Plan for {{projectName}} passed checks. {{planSnapshot}} {{reviewModel}} {{crossModelFeedback}}",
+  }),
 }));
 
 vi.mock("../agent/agent.js", () => ({
@@ -17,8 +23,8 @@ vi.mock("../api/linear-api.js", () => ({}));
 
 vi.mock("openclaw/plugin-sdk", () => ({}));
 
-vi.mock("./pipeline.js", () => ({
-  loadRawPromptYaml: loadRawPromptYamlMock,
+vi.mock("./prompt-config.js", () => ({
+  loadPlannerPrompts: loadPlannerPromptsMock,
 }));
 
 // Mock CLI tool runners for cross-model review
@@ -140,7 +146,13 @@ function createSession(overrides?: Record<string, unknown>) {
 afterEach(() => {
   vi.clearAllMocks();
   runAgentMock.mockResolvedValue({ success: true, output: "Mock planner response" });
-  loadRawPromptYamlMock.mockReturnValue(null);
+  loadPlannerPromptsMock.mockReturnValue({
+    system: "You are a product planning specialist.",
+    interview: "Project: {{projectName}}\n{{planSnapshot}}\n{{userMessage}}",
+    audit_prompt: "Run audit_plan for {{projectName}}.",
+    welcome: "Entering planning mode for **{{projectName}}**.",
+    review: "Plan for {{projectName}} passed checks. {{planSnapshot}} {{reviewModel}} {{crossModelFeedback}}",
+  });
   vi.mocked(auditPlan).mockReturnValue({ pass: true, problems: [], warnings: [] });
 });
 
@@ -796,12 +808,12 @@ describe("loadPlannerPrompts — via handlePlannerTurn", () => {
   };
 
   it("uses custom planner prompts from YAML when available", async () => {
-    loadRawPromptYamlMock.mockReturnValue({
-      planner: {
-        system: "Custom system prompt",
-        interview: "Custom interview: {{userMessage}}",
-        // leave other keys undefined to test ?? fallback
-      },
+    loadPlannerPromptsMock.mockReturnValue({
+      system: "Custom system prompt",
+      interview: "Custom interview: {{userMessage}}",
+      audit_prompt: "Run audit_plan for {{projectName}}.",
+      welcome: "Entering planning mode for **{{projectName}}**.",
+      review: "{{projectName}} {{planSnapshot}} {{reviewModel}} {{crossModelFeedback}}",
     });
 
     const ctx = createCtx();
@@ -817,10 +829,12 @@ describe("loadPlannerPrompts — via handlePlannerTurn", () => {
   });
 
   it("uses default welcome when YAML planner.welcome is undefined", async () => {
-    loadRawPromptYamlMock.mockReturnValue({
-      planner: {
-        welcome: "Custom welcome for **{{projectName}}**!",
-      },
+    loadPlannerPromptsMock.mockReturnValue({
+      system: "You are a product planning specialist.",
+      interview: "Project: {{projectName}}\n{{planSnapshot}}\n{{userMessage}}",
+      audit_prompt: "Run audit_plan for {{projectName}}.",
+      welcome: "Custom welcome for **{{projectName}}**!",
+      review: "{{projectName}} {{planSnapshot}} {{reviewModel}} {{crossModelFeedback}}",
     });
 
     const rootIssue = {

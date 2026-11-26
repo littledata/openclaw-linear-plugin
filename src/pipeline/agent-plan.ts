@@ -6,11 +6,9 @@
  * steps — `{ content, status }` — and every update REPLACES the whole array
  * (there are no partial/step updates). See linear.app/developers agent plans.
  *
- * Our pipeline is three levels deep: state-plan PHASES (Implement, Code review,
- * QA), each specialist ASSIGNMENT (Spine, Forge, …) nested under its phase, and
- * that specialist's own ordered STEPS nested under it. Linear's plan is flat, so
- * we model the three levels here and flatten to a flat step list, rendering
- * assignments and steps as prefixed rows under their parent.
+ * Apex's visible plan is intentionally concise: one LLM-authored row per child
+ * specialist plus a final Apex review row. Detailed specialist plans belong to
+ * the child AgentSessions and are never copied into the parent checklist.
  *
  * Status is driven live: the orchestrator flips phase rows; the subagent
  * lifecycle hooks flip a specialist's assignment (and its steps) as the spawned
@@ -66,6 +64,16 @@ function normalizeKey(id: string): string {
   return parts[parts.length - 1] || raw;
 }
 
+/** Remove a model-repeated specialist label before the renderer adds it. */
+function normalizeAssignmentTask(label: string, task: string): string {
+  const normalized = task.trim();
+  const escapedLabel = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const withoutLabel = normalized
+    .replace(new RegExp(`^${escapedLabel}\\s*(?:—|–|-|:)\\s*`, "i"), "")
+    .trim();
+  return withoutLabel || normalized;
+}
+
 export interface SessionPlanOptions {
   linearApi: Pick<LinearAgentApi, "updateSession">;
   agentSessionId?: string;
@@ -86,20 +94,18 @@ export interface AssignmentInput {
 }
 
 /**
- * Builds and pushes a Linear agent-session plan for one dispatch. Phases are
- * top-level rows; each specialist assignment nests under its phase, and its
- * steps nest under it. Each `flush()` replaces the entire plan (Linear requires
- * full replacement).
+ * Builds and pushes a Linear AgentSession plan for one dispatch. Apex sessions
+ * show only its validated specialist assignments and final review. Other phase
+ * types retain the legacy flattened representation. Each `flush()` replaces the
+ * entire plan (Linear requires full replacement).
  */
 export class SessionPlan {
   private phases: PhaseNode[] = [];
-  /** When set, the plan shows only this single placeholder row (e.g. while Apex
-   *  is still preparing the plan) and hides the phase/assignment tree. */
-  private preparing: string | null = null;
   /** Implement phase rendered as Apex orchestration stages instead of one
    * opaque "Implement" row. */
   private apexPhaseIndex: number | null = null;
-  private apexPlanningStatus: PlanStepStatus = "pending";
+  /** Remains false until Apex's model output has passed plan validation. */
+  private apexPlanReady = false;
   private apexReviewStatus: PlanStepStatus = "pending";
 
   /**
@@ -121,28 +127,14 @@ export class SessionPlan {
   }
 
   /**
-   * Render one phase as Apex's explicit orchestration lifecycle: formulate the
-   * plan, wait for each specialist, then review their combined work.
+   * Render one phase as Apex's explicit orchestration lifecycle once its model
+   * has produced validated specialist assignments.
    * @param index - the plan-implement phase index
    */
   configureApexOrchestration(index: number): void {
     this.apexPhaseIndex = index;
-    this.apexPlanningStatus = "inProgress";
+    this.apexPlanReady = false;
     this.apexReviewStatus = "pending";
-  }
-
-  /**
-   * Show a single placeholder row instead of the tree (e.g. "Apex is preparing
-   * the plan…") until the real plan is ready. Cleared by `clearPreparing()`.
-   * @param message - the placeholder row text
-   */
-  setPreparing(message: string): void {
-    this.preparing = message;
-  }
-
-  /** Reveal the phase/assignment tree, dropping any preparing placeholder. */
-  clearPreparing(): void {
-    this.preparing = null;
   }
 
   /**
@@ -156,17 +148,15 @@ export class SessionPlan {
     node.status = status;
     if (index !== this.apexPhaseIndex) return;
     if (status === "completed") {
-      this.apexPlanningStatus = "completed";
       this.apexReviewStatus = "completed";
     } else if (status === "canceled") {
-      if (this.apexPlanningStatus !== "completed") this.apexPlanningStatus = "canceled";
       if (this.apexReviewStatus !== "completed") this.apexReviewStatus = "canceled";
     }
   }
 
   /**
-   * Attach (replace) the specialist assignments — each with its own steps —
-   * nested under a phase.
+   * Attach (replace) validated specialist assignments. Their internal steps are
+   * retained for child handoff but omitted from Apex's visible checklist.
    * @param index - phase index to nest under
    * @param assignments - specialist rows (key + label + ordered steps)
    */
@@ -176,11 +166,14 @@ export class SessionPlan {
     node.assignments = assignments.map((a) => ({
       key: normalizeKey(a.key),
       label: a.label,
-      task: a.task || a.steps[0] || `${a.label} assignment`,
+      task: normalizeAssignmentTask(
+        a.label,
+        a.task || a.steps[0] || `${a.label} assignment`,
+      ),
       status: "pending",
       steps: a.steps.map((content) => ({ content, status: "pending" as PlanStepStatus })),
     }));
-    if (index === this.apexPhaseIndex) this.apexPlanningStatus = "completed";
+    if (index === this.apexPhaseIndex) this.apexPlanReady = true;
   }
 
   /**
@@ -240,30 +233,25 @@ export class SessionPlan {
     }
   }
 
-  /** Flatten the three-level model into Linear's flat, prefixed step list. */
+  /** Flatten the current model into Linear's plan rows. */
   toSteps(): PlanStep[] {
-    if (this.preparing && this.apexPhaseIndex === null) {
-      return [{ content: this.preparing, status: "inProgress" }];
+    if (this.apexPhaseIndex !== null) {
+      if (!this.apexPlanReady) return [];
+      const phase = this.phases[this.apexPhaseIndex];
+      if (!phase) return [];
+      return [
+        ...phase.assignments.map((assignment) => ({
+          content: `${assignment.label} — ${assignment.task}`,
+          status: assignment.status,
+        })),
+        {
+          content: "Apex — Review specialist work and validate the combined change",
+          status: this.apexReviewStatus,
+        },
+      ];
     }
     const steps: PlanStep[] = [];
-    for (const [phaseIndex, phase] of this.phases.entries()) {
-      if (phaseIndex === this.apexPhaseIndex) {
-        steps.push({ content: "Formulate plan", status: this.apexPlanningStatus });
-        for (const assignment of phase.assignments) {
-          steps.push({
-            content: `Wait for ${assignment.label} — ${assignment.task}`,
-            status: assignment.status,
-          });
-          for (const step of assignment.steps) {
-            steps.push({ content: `${STEP_PREFIX}${step.content}`, status: step.status });
-          }
-        }
-        steps.push({
-          content: "Apex reviews specialist work and validates the combined change",
-          status: this.apexReviewStatus,
-        });
-        continue;
-      }
+    for (const phase of this.phases) {
       steps.push({ content: phase.label, status: phase.status });
       for (const assignment of phase.assignments) {
         steps.push({ content: `${ASSIGNMENT_PREFIX}${assignment.label}`, status: assignment.status });
@@ -310,13 +298,16 @@ export class SessionPlan {
       status: "pending",
       steps: assignment.steps.map((content) => ({ content, status: "pending" })),
     });
+    if (index === this.apexPhaseIndex) this.apexPlanReady = true;
   }
 
   /** Push the current plan to Linear (full replacement). Best-effort. */
   async flush(): Promise<void> {
     if (!this.active) return;
+    const plan = this.toSteps();
+    if (!plan.length) return;
     try {
-      await this.opts.linearApi.updateSession(this.opts.agentSessionId as string, { plan: this.toSteps() });
+      await this.opts.linearApi.updateSession(this.opts.agentSessionId as string, { plan });
     } catch (err) {
       this.opts.logger?.warn(`[agent-plan] could not update session plan: ${err}`);
     }

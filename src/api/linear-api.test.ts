@@ -480,6 +480,7 @@ describe("LinearAgentApi", () => {
       const id = await api.createComment("issue-99", "Test comment body", {
         createAsUser: "user-1",
         displayIconUrl: "https://example.com/icon.png",
+        createOnSyncedSlackThread: true,
       });
 
       expect(id).toBe("comment-abc");
@@ -490,6 +491,7 @@ describe("LinearAgentApi", () => {
         body: "Test comment body",
         createAsUser: "user-1",
         displayIconUrl: "https://example.com/icon.png",
+        createOnSyncedSlackThread: true,
       });
     });
   });
@@ -502,6 +504,7 @@ describe("LinearAgentApi", () => {
         title: "Fix the bug",
         description: "Something is broken",
         estimate: 3,
+        priority: 2,
         state: { name: "In Progress" },
         assignee: { name: "Alice" },
         delegate: { id: "app-1", name: "Vasile" },
@@ -517,11 +520,26 @@ describe("LinearAgentApi", () => {
         relations: { nodes: [] },
         attachments: {
           nodes: [{
+            id: "att-1",
             url: "https://github.com/littledata/ld-shopify/pull/12",
             title: "Fix market events",
             sourceType: "github",
+            metadata: {},
           }],
         },
+        needs: {
+          nodes: [{
+            id: "need-1",
+            body: "Events are missing",
+            content: null,
+            url: "https://linear.app/customer-request/1",
+            customer: { id: "customer-1", name: "Acme", domains: ["acme.myshopify.com"] },
+            attachment: null,
+          }],
+        },
+        syncedWith: { service: "slack" },
+        asksRequester: { name: "Support", email: "support@example.com" },
+        asksExternalUserRequester: null,
       };
 
       fetchMock.mockResolvedValueOnce(okResponse({ issue: issueData }));
@@ -534,6 +552,7 @@ describe("LinearAgentApi", () => {
       expect(result.title).toBe("Fix the bug");
       expect(result.description).toBe("Something is broken");
       expect(result.estimate).toBe(3);
+      expect(result.priority).toBe(2);
       expect(result.state.name).toBe("In Progress");
       expect(result.assignee?.name).toBe("Alice");
       expect(result.delegate?.id).toBe("app-1");
@@ -544,6 +563,8 @@ describe("LinearAgentApi", () => {
       expect(result.parent).toBeNull();
       expect(result.relations.nodes).toHaveLength(0);
       expect(result.attachments.nodes[0].url).toContain("/pull/12");
+      expect(result.needs.nodes[0].customer?.name).toBe("Acme");
+      expect(result.syncedWith?.service).toBe("slack");
 
       // Verify variables sent
       const body = JSON.parse(fetchMock.mock.calls[0][1].body);

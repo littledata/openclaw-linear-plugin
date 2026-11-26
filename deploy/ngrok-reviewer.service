@@ -1,0 +1,15 @@
+[Unit]
+Description=ngrok tunnel for the LilReviewer OpenClaw gateway
+After=network-online.target openclaw-reviewer-gateway.service
+Wants=network-online.target openclaw-reviewer-gateway.service
+
+[Service]
+Type=simple
+Environment=HOME=/root
+ExecStart=/usr/local/bin/ngrok http 18791 --url https://ld-lilreviewer.ngrok.pro --traffic-policy-file /root/.config/ngrok/reviewer-policy.yml --config /root/.config/ngrok/ngrok.yml --log stdout --log-format logfmt
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target

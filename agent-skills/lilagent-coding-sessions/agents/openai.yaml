@@ -1,0 +1,5 @@
+interface:
+  display_name: "LilAgent Coding Sessions"
+  short_description: "Safely hand coding-session management to LilCoder"
+  default_prompt: "Use $lilagent-coding-sessions to inspect or delegate this bounded coding-session management request to LilCoder."
+

@@ -51,6 +51,8 @@ describe("ensureAgentsRegistered", () => {
     expect(calls[0].mode).toBe("auto");
     const ids = draft.agents.list.map((e: any) => e.id);
     expect(ids).toEqual(["main", "apex", "warden"]);
+    expect(draft.agents.defaults.skipBootstrap).toBe(true);
+    expect(draft.agents.list[0].tools.deny).toContain("group:memory");
 
     const apex = draft.agents.list.find((e: any) => e.id === "apex");
     expect(apex.skills).toEqual(["apex-plan", "apex-review"]);
@@ -62,6 +64,7 @@ describe("ensureAgentsRegistered", () => {
     // Write-isolation: every provisioned agent denies host writes/exec but keeps
     // sessions_spawn so leads can delegate.
     expect(apex.tools.deny).toContain("group:runtime");
+    expect(apex.tools.deny).toContain("group:memory");
     expect(apex.tools.deny).toContain("write");
     expect(apex.tools.deny).not.toContain("sessions_spawn");
   });
@@ -70,6 +73,52 @@ describe("ensureAgentsRegistered", () => {
     const { api, draft } = fakeApi({});
     await ensureAgentsRegistered(api, [ROSTER[0]]);
     expect(draft.agents.list.map((e: any) => e.id)).toEqual(["apex"]);
+    expect(draft.agents.defaults.skipBootstrap).toBe(true);
+  });
+
+  it("preserves existing main-agent tool denials while disabling personal memory", async () => {
+    const { api, draft } = fakeApi({
+      agents: { list: [{ id: "main", tools: { deny: ["image"] } }] },
+    });
+
+    await ensureAgentsRegistered(api, [ROSTER[0]]);
+
+    expect(draft.agents.list[0].tools.deny).toEqual(["image", "group:memory"]);
+  });
+
+  it("binds external skills without treating them as plugin-installed skills", async () => {
+    const { api, draft } = fakeApi({});
+    await ensureAgentsRegistered(api, [{
+      ...ROSTER[1],
+      externalSkills: ["bug-report-investigation"],
+    }]);
+
+    expect(draft.agents.list[0].skills).toEqual([
+      "warden-audit",
+      "bug-report-investigation",
+    ]);
+  });
+
+  it("omits the skills allowlist when an agent inherits all installed skills", async () => {
+    const { api, draft } = fakeApi({});
+    await ensureAgentsRegistered(api, [{
+      ...ROSTER[1],
+      inheritAllSkills: true,
+    }]);
+
+    expect(draft.agents.list[0].skills).toBeUndefined();
+  });
+
+  it("keeps trusted runtime access while retaining direct mutation denials", async () => {
+    const { api, draft } = fakeApi({});
+    await ensureAgentsRegistered(api, [{
+      ...ROSTER[1],
+      allowHostRuntime: true,
+    }]);
+
+    expect(draft.agents.list[0].tools.deny).not.toContain("group:runtime");
+    expect(draft.agents.list[0].tools.deny).toContain("write");
+    expect(draft.agents.list[0].tools.deny).toContain("cli_codex");
   });
 
   it("does not clobber operator-set fields on existing agents (non-overwrite)", async () => {
@@ -93,6 +142,18 @@ describe("ensureAgentsRegistered", () => {
     expect(apex.model).toBe("custom/model");
     expect(apex.skills).toEqual(["apex-plan", "apex-review"]);
     expect(result.updated).toEqual(["apex"]);
+  });
+
+  it("removes a stale allowlist on overwrite for an inherit-all agent", async () => {
+    const { api, draft } = fakeApi({
+      agents: { list: [{ id: "warden", skills: ["stale"] }] },
+    });
+    await ensureAgentsRegistered(api, [{
+      ...ROSTER[1],
+      inheritAllSkills: true,
+    }], { overwrite: true });
+
+    expect(draft.agents.list[0].skills).toBeUndefined();
   });
 
   it("throws when the config mutation API is unavailable", async () => {

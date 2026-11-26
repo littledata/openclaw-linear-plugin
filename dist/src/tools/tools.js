@@ -2,9 +2,10 @@ import { createCodeTools } from "./code-tool.js";
 import { createLinearIssuesTool } from "./linear-issues-tool.js";
 import { createSteeringTools } from "./steering-tools.js";
 import { createContainerTools } from "./container-tools.js";
+import { createCodingSessionsTool } from "./coding-sessions-tool.js";
 export function createLinearTools(api, ctx) {
     const pluginConfig = api.pluginConfig;
-    // Per-backend coding CLI tools: cli_codex, cli_claude, cli_gemini
+    // Register only coding CLI backends installed on this gateway.
     const codeTools = [];
     try {
         codeTools.push(...createCodeTools(api, ctx));
@@ -19,6 +20,12 @@ export function createLinearTools(api, ctx) {
     }
     catch (err) {
         api.logger.warn(`linear_issues tool not available: ${err}`);
+    }
+    try {
+        linearIssuesTools.push(createCodingSessionsTool(api, ctx));
+    }
+    catch (err) {
+        api.logger.warn(`coding_sessions tool not available: ${err}`);
     }
     // Per-ticket container sandbox tools (write-isolated code changes + running).
     const containerTools = [];

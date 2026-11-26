@@ -3,9 +3,6 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-// Mock pipeline.js to break the import chain: artifacts → pipeline → agent → extensionAPI
-vi.mock("./pipeline.js", () => ({}));
-
 import {
   ensureClawDir,
   ensureGitignore,
@@ -14,7 +11,6 @@ import {
   updateManifest,
   saveWorkerOutput,
   savePlan,
-  saveAuditVerdict,
   appendLog,
   writeSummary,
   buildSummaryFromArtifacts,
@@ -179,16 +175,6 @@ describe("savePlan", () => {
   });
 });
 
-describe("saveAuditVerdict", () => {
-  it("writes audit-{N}.json with correct JSON", () => {
-    const tmp = makeTmpDir();
-    const verdict = { pass: true, criteria: ["tests pass"], gaps: [], testResults: "all green" };
-    saveAuditVerdict(tmp, 0, verdict);
-    const raw = readFileSync(join(tmp, ".claw", "audit-0.json"), "utf-8");
-    expect(JSON.parse(raw)).toEqual(verdict);
-  });
-});
-
 // ---------------------------------------------------------------------------
 // Interaction log
 // ---------------------------------------------------------------------------
@@ -309,9 +295,17 @@ describe("buildSummaryFromArtifacts", () => {
     const tmp = makeTmpDir();
     writeManifest(tmp, makeManifest({ worktreePath: tmp, attempts: 2 }));
     saveWorkerOutput(tmp, 0, "attempt 0 output");
-    saveAuditVerdict(tmp, 0, { pass: false, criteria: ["c1"], gaps: ["g1"], testResults: "fail" });
+    writeFileSync(
+      join(tmp, ".claw", "audit-0.json"),
+      JSON.stringify({ pass: false, criteria: ["c1"], gaps: ["g1"], testResults: "fail" }),
+      "utf-8",
+    );
     saveWorkerOutput(tmp, 1, "attempt 1 output");
-    saveAuditVerdict(tmp, 1, { pass: true, criteria: ["c2"], gaps: [], testResults: "pass" });
+    writeFileSync(
+      join(tmp, ".claw", "audit-1.json"),
+      JSON.stringify({ pass: true, criteria: ["c2"], gaps: [], testResults: "pass" }),
+      "utf-8",
+    );
 
     const summary = buildSummaryFromArtifacts(tmp)!;
     expect(summary).toContain("## Attempt 0");

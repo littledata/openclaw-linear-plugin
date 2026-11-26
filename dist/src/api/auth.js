@@ -1,8 +1,26 @@
 export const LINEAR_OAUTH_AUTH_URL = "https://linear.app/oauth/authorize";
 export const LINEAR_OAUTH_TOKEN_URL = "https://api.linear.app/oauth/token";
-// Coding agents are invoked only through delegation. Keep them assignable, but
-// do not make the app user available in Linear's @mention surfaces.
-export const LINEAR_AGENT_SCOPES = "read,write,app:assignable";
+/** Default scopes for a delegation-only Linear agent profile. */
+export const DEFAULT_LINEAR_AGENT_SCOPES = [
+    "read",
+    "write",
+    "app:assignable",
+];
+/** Backward-compatible string form of the default scope set. */
+export const LINEAR_AGENT_SCOPES = DEFAULT_LINEAR_AGENT_SCOPES.join(",");
+/** Resolve the exact OAuth scopes requested by this OpenClaw profile. */
+export function resolveLinearAgentScopes(pluginConfig) {
+    const configured = pluginConfig?.linearOAuthScopes;
+    if (!Array.isArray(configured))
+        return [...DEFAULT_LINEAR_AGENT_SCOPES];
+    const scopes = configured
+        .filter((scope) => typeof scope === "string")
+        .map((scope) => scope.trim())
+        .filter(Boolean);
+    return scopes.length > 0
+        ? [...new Set(scopes)]
+        : [...DEFAULT_LINEAR_AGENT_SCOPES];
+}
 // Token refresh helper — Linear tokens expire; refresh before they do
 export async function refreshLinearToken(clientId, clientSecret, refreshToken) {
     const response = await fetch(LINEAR_OAUTH_TOKEN_URL, {
@@ -57,7 +75,8 @@ export function registerLinearProvider(api) {
                     const gatewayPort = process.env.OPENCLAW_GATEWAY_PORT ?? "18789";
                     const redirectUri = pluginConfig?.redirectUri ?? process.env.LINEAR_REDIRECT_URI ?? `http://localhost:${gatewayPort}/linear/oauth/callback`;
                     const state = Math.random().toString(36).substring(7);
-                    const authUrl = `${LINEAR_OAUTH_AUTH_URL}?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(LINEAR_AGENT_SCOPES)}&state=${state}&actor=app`;
+                    const scopes = resolveLinearAgentScopes(pluginConfig).join(",");
+                    const authUrl = `${LINEAR_OAUTH_AUTH_URL}?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(scopes)}&state=${state}&actor=app`;
                     await handlers.onAuth({ url: authUrl });
                     const code = await handlers.onPrompt({
                         message: "Enter the code from Linear",

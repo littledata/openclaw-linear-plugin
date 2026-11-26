@@ -302,6 +302,8 @@ export class LinearAgentApi {
             input.createAsUser = opts.createAsUser;
         if (opts?.displayIconUrl)
             input.displayIconUrl = opts.displayIconUrl;
+        if (opts?.createOnSyncedSlackThread)
+            input.createOnSyncedSlackThread = true;
         const data = await this.gql(`mutation CommentCreate($input: CommentCreateInput!) {
         commentCreate(input: $input) {
           success
@@ -318,7 +320,8 @@ export class LinearAgentApi {
           title
           description
           estimate
-          state { name type }
+          priority
+          state { id name type }
           creator { name email }
           assignee { name }
           delegate { id name }
@@ -334,7 +337,20 @@ export class LinearAgentApi {
           project { id name }
           parent { id identifier }
           relations { nodes { type relatedIssue { id identifier title } } }
-          attachments(first: 50) { nodes { url title sourceType } }
+          attachments(first: 50) { nodes { id url title sourceType metadata } }
+          needs(first: 50) {
+            nodes {
+              id
+              body
+              content
+              url
+              customer { id name domains }
+              attachment { id url title sourceType metadata }
+            }
+          }
+          syncedWith { service }
+          asksRequester { name email }
+          asksExternalUserRequester { name email }
         }
       }`, { id: issueId });
         return data.issue;

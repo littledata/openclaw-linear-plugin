@@ -11,13 +11,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // ── Mocks ──────────────────────────────────────────────────────────
 
-vi.mock("./pipeline.js", () => ({
-  runPlannerStage: vi.fn().mockResolvedValue("mock plan"),
-  runFullPipeline: vi.fn().mockResolvedValue(undefined),
-  resumePipeline: vi.fn().mockResolvedValue(undefined),
-  spawnWorker: vi.fn().mockResolvedValue(undefined),
-}));
-
 const mockGetViewerId = vi.fn().mockResolvedValue("viewer-bot-1");
 
 vi.mock("../api/linear-api.js", () => ({
@@ -71,7 +64,7 @@ function createApi(): OpenClawPluginApi {
       debug: vi.fn(),
     },
     runtime: {},
-    pluginConfig: {},
+    pluginConfig: { triage: { enabled: true } },
   } as unknown as OpenClawPluginApi;
 }
 
@@ -309,11 +302,11 @@ describe("webhook deduplication", () => {
     expect(logs.some((l) => l.includes("dispatch active") && l.includes("ENG-505"))).toBe(true);
   });
 
-  it("ignores AppUserNotification events", async () => {
+  it("ignores AppUserNotification events unrelated to assignment", async () => {
     const payload = {
       type: "AppUserNotification",
-      action: "create",
-      notification: { type: "issueAssigned" },
+      action: "issueCommentReaction",
+      notification: { type: "issueCommentReaction" },
       appUserId: "app-user-1",
     };
 
@@ -322,7 +315,7 @@ describe("webhook deduplication", () => {
 
     expect(result.status).toBe(200);
     const logs = infoLogs(api);
-    expect(logs.some((l) => l.includes("AppUserNotification ignored"))).toBe(true);
+    expect(logs.some((l) => l.includes("AppUserNotification ignored: issueCommentReaction"))).toBe(true);
   });
 
   it("skips duplicate Issue.create with same issue ID", async () => {

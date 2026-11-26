@@ -3,14 +3,28 @@
 export function delegateRoutingConfig(cfg) {
     return cfg?.delegateRouting ?? {};
 }
-function lookupOwner(stateOwners, state) {
+/**
+ * Resolve the logical delegate owner configured for a Linear workflow state.
+ * State matching is case-insensitive so profiles can share one policy even
+ * when teams use slightly different capitalization.
+ * @param stateOwners - workflow-state name to logical owner mapping
+ * @param state - current Linear workflow-state name
+ * @returns the configured logical owner, when one exists
+ */
+export function resolveDelegateOwnerForState(stateOwners, state) {
     const wanted = state.trim().toLocaleLowerCase();
     return Object.entries(stateOwners).find(([name]) => name.trim().toLocaleLowerCase() === wanted)?.[1];
 }
+function includesState(states, state) {
+    const wanted = state.trim().toLocaleLowerCase();
+    return states.some((name) => name.trim().toLocaleLowerCase() === wanted);
+}
 /**
  * Transfer a ticket from this profile to the configured owner for its current
- * workflow state. Only a ticket currently delegated to this profile is
- * eligible; unassigned, human-owned, and peer-owned tickets are untouched.
+ * workflow state. A ticket currently delegated to this profile can be handed
+ * off. An un-delegated ticket can be claimed only when its state is explicitly
+ * listed in `selfDelegateStates` and this profile owns that state. Human- and
+ * peer-delegated tickets are untouched.
  * @param config - routing configuration shared by the cooperating profiles
  * @param issue - issue fields present in the webhook
  * @param linearApi - minimal Linear API surface used for enrichment and transfer
@@ -34,11 +48,28 @@ export async function routeDelegateForState(config, issue, linearApi) {
         currentDelegateId = current.delegateId ?? current.delegate?.id ?? undefined;
         state = current.state?.name ?? undefined;
     }
-    if (currentDelegateId !== selfDelegateId || !state)
+    if (!state)
         return { action: "ignored" };
-    const toOwner = lookupOwner(stateOwners, state);
+    const toOwner = resolveDelegateOwnerForState(stateOwners, state);
     const targetDelegateId = toOwner ? owners[toOwner] : undefined;
-    if (!toOwner || !targetDelegateId || targetDelegateId === currentDelegateId) {
+    if (!toOwner || !targetDelegateId)
+        return { action: "unchanged" };
+    if (!currentDelegateId) {
+        if (toOwner !== selfOwner ||
+            !includesState(config.selfDelegateStates ?? [], state)) {
+            return { action: "ignored" };
+        }
+        await linearApi.updateIssue(issue.id, { delegateId: selfDelegateId });
+        return {
+            action: "self-delegated",
+            owner: selfOwner,
+            delegateId: selfDelegateId,
+            state,
+        };
+    }
+    if (currentDelegateId !== selfDelegateId)
+        return { action: "ignored" };
+    if (targetDelegateId === currentDelegateId) {
         return { action: "unchanged" };
     }
     await linearApi.updateIssue(issue.id, { delegateId: targetDelegateId });

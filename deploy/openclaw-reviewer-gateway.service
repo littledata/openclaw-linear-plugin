@@ -1,0 +1,19 @@
+[Unit]
+Description=OpenClaw reviewer gateway (profile reviewer, port 18791, Linear plugin)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=HOME=/root
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.npm-global/bin
+Environment=CODEX_APP_SERVER_BIN=/opt/codex-next/node_modules/.bin/codex
+EnvironmentFile=/etc/openclaw-coding.env
+EnvironmentFile=/root/.openclaw-reviewer/linear.env
+ExecStart=/usr/bin/openclaw --profile reviewer gateway run --port 18791
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target

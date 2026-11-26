@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { routeDelegateForState, type DelegateRoutingConfig } from "./delegate-routing.js";
+import {
+  resolveDelegateOwnerForState,
+  routeDelegateForState,
+  type DelegateRoutingConfig,
+} from "./delegate-routing.js";
 
 const config: DelegateRoutingConfig = {
   enabled: true,
@@ -13,7 +17,69 @@ const config: DelegateRoutingConfig = {
   },
 };
 
+const claimingConfig: DelegateRoutingConfig = {
+  ...config,
+  selfDelegateStates: ["Triage"],
+};
+
 describe("routeDelegateForState", () => {
+  it("routes a three-profile coder-reviewer loop in both directions", async () => {
+    const owners = {
+      triage: "lil-agent-id",
+      delivery: "lil-coder-id",
+      review: "lil-reviewer-id",
+    };
+    const stateOwners = {
+      Triage: "triage",
+      "In Progress": "delivery",
+      "In Code Review": "review",
+    };
+    const updateIssue = vi.fn().mockResolvedValue({});
+
+    const toReviewer = await routeDelegateForState(
+      { enabled: true, selfOwner: "delivery", owners, stateOwners },
+      {
+        id: "issue-review-loop",
+        delegateId: "lil-coder-id",
+        state: { name: "In Code Review" },
+      },
+      { getIssueDetails: vi.fn(), updateIssue },
+    );
+    const toCoder = await routeDelegateForState(
+      { enabled: true, selfOwner: "review", owners, stateOwners },
+      {
+        id: "issue-review-loop",
+        delegateId: "lil-reviewer-id",
+        state: { name: "In Progress" },
+      },
+      { getIssueDetails: vi.fn(), updateIssue },
+    );
+
+    expect(toReviewer).toMatchObject({
+      action: "transferred",
+      fromOwner: "delivery",
+      toOwner: "review",
+    });
+    expect(toCoder).toMatchObject({
+      action: "transferred",
+      fromOwner: "review",
+      toOwner: "delivery",
+    });
+    expect(updateIssue).toHaveBeenNthCalledWith(1, "issue-review-loop", {
+      delegateId: "lil-reviewer-id",
+    });
+    expect(updateIssue).toHaveBeenNthCalledWith(2, "issue-review-loop", {
+      delegateId: "lil-coder-id",
+    });
+  });
+
+  it("resolves state owners case-insensitively", () => {
+    expect(resolveDelegateOwnerForState(
+      { "In Code Review": "review" },
+      "in code review",
+    )).toBe("review");
+  });
+
   it("hands a triage-owned delivery state to Vasile", async () => {
     const updateIssue = vi.fn().mockResolvedValue({});
     const result = await routeDelegateForState(
@@ -45,6 +111,50 @@ describe("routeDelegateForState", () => {
       );
       expect(result.action).toBe("ignored");
     }
+    expect(updateIssue).not.toHaveBeenCalled();
+  });
+
+  it("self-delegates an un-delegated issue in an explicitly configured state", async () => {
+    const updateIssue = vi.fn().mockResolvedValue({});
+    const getIssueDetails = vi.fn().mockResolvedValue({
+      id: "issue-1",
+      state: { name: "triage" },
+    });
+
+    const result = await routeDelegateForState(
+      claimingConfig,
+      { id: "issue-1", state: { name: "Triage" } },
+      { getIssueDetails, updateIssue },
+    );
+
+    expect(result).toMatchObject({
+      action: "self-delegated",
+      owner: "triage",
+      delegateId: "lil-agent-id",
+    });
+    expect(updateIssue).toHaveBeenCalledWith("issue-1", {
+      delegateId: "lil-agent-id",
+    });
+  });
+
+  it("does not claim un-delegated issues outside its claim states or ownership", async () => {
+    const updateIssue = vi.fn();
+
+    for (const state of ["In Progress", "Code Review"]) {
+      const result = await routeDelegateForState(
+        claimingConfig,
+        { id: `issue-${state}`, state: { name: state } },
+        {
+          getIssueDetails: vi.fn().mockResolvedValue({
+            id: `issue-${state}`,
+            state: { name: state },
+          }),
+          updateIssue,
+        },
+      );
+      expect(result.action).toBe("ignored");
+    }
+
     expect(updateIssue).not.toHaveBeenCalled();
   });
 

@@ -6,15 +6,21 @@ import type { OpenClawPluginApi } from "openclaw/plugin-sdk";
 import { createInterface } from "node:readline";
 import { exec } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 import { resolveLinearToken, LinearAgentApi, AUTH_PROFILES_PATH, LINEAR_GRAPHQL_URL } from "../api/linear-api.js";
 import { validateRepoPath } from "./multi-repo.js";
 import { listGitHubInstallationRepositories } from "./github-repository-catalog.js";
 import { resolveGitHubAppConfig, type GitHubAppRole } from "./github-app-auth.js";
-import { LINEAR_OAUTH_AUTH_URL, LINEAR_OAUTH_TOKEN_URL, LINEAR_AGENT_SCOPES } from "../api/auth.js";
+import {
+  LINEAR_OAUTH_AUTH_URL,
+  LINEAR_OAUTH_TOKEN_URL,
+  resolveLinearAgentScopes,
+} from "../api/auth.js";
 import { listWorktrees } from "./codex-worktree.js";
-import { loadPrompts, clearPromptCache } from "../pipeline/pipeline.js";
+import {
+  loadPlannerPrompts,
+  resolvePromptsPath,
+} from "../pipeline/prompt-config.js";
 import { PROFILES_PATH, createAgentProfilesFile, loadAgentProfiles } from "./shared-profiles.js";
 import { provisionTononeAgents } from "../provisioning/provision.js";
 import { resolveRoster } from "../provisioning/agent-roster.js";
@@ -127,7 +133,8 @@ export function registerCli(program: Command, api: OpenClawPluginApi): void {
         ?? `http://localhost:${gatewayPort}/linear/oauth/callback`;
 
       const state = Math.random().toString(36).substring(7);
-      const authUrl = `${LINEAR_OAUTH_AUTH_URL}?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(LINEAR_AGENT_SCOPES)}&state=${state}&actor=app`;
+      const scopes = resolveLinearAgentScopes(pluginConfig).join(",");
+      const authUrl = `${LINEAR_OAUTH_AUTH_URL}?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(scopes)}&state=${state}&actor=app`;
 
       console.log("\nOpening Linear OAuth authorization page...\n");
       console.log(`  ${authUrl}\n`);
@@ -402,7 +409,8 @@ export function registerCli(program: Command, api: OpenClawPluginApi): void {
               ?? `http://localhost:${gatewayPort}/linear/oauth/callback`;
 
             const state = Math.random().toString(36).substring(7);
-            const authUrl = `${LINEAR_OAUTH_AUTH_URL}?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(LINEAR_AGENT_SCOPES)}&state=${state}&actor=app`;
+            const scopes = resolveLinearAgentScopes(pluginConfig).join(",");
+            const authUrl = `${LINEAR_OAUTH_AUTH_URL}?client_id=${clientId}&redirect_uri=${encodeURIComponent(redirectUri)}&response_type=code&scope=${encodeURIComponent(scopes)}&state=${state}&actor=app`;
 
             console.log("\n  Opening Linear OAuth page...\n");
             console.log(`    ${authUrl}\n`);
@@ -689,6 +697,10 @@ export function registerCli(program: Command, api: OpenClawPluginApi): void {
         console.log(`  ✓ Agents created:  ${result.created.join(", ") || "(none)"}`);
         if (result.updated.length) console.log(`  ✓ Agents updated:  ${result.updated.join(", ")}`);
         if (result.skipped.length) console.log(`  · Agents skipped:  ${result.skipped.join(", ")}`);
+        console.log(`  ✓ Coding workspaces: ${result.workspaceRoots.length} lean profile(s)`);
+        if (result.removedWorkspaceFiles.length) {
+          console.log(`  ✓ Bootstrap files removed: ${result.removedWorkspaceFiles.length}`);
+        }
         console.log(`\n  Restart the gateway to fully apply agent registration.\n`);
       } catch (err) {
         console.error(`  ✗ Provisioning failed: ${err instanceof Error ? err.message : String(err)}\n`);
@@ -756,23 +768,15 @@ export function registerCli(program: Command, api: OpenClawPluginApi): void {
   // --- openclaw openclaw-linear prompts ---
   const prompts = linear
     .command("prompts")
-    .description("Manage pipeline prompt templates (prompts.yaml)");
+    .description("Inspect planner prompt templates (prompts.yaml)");
 
   prompts
     .command("show")
-    .description("Print resolved prompts (global or per-project)")
-    .option("--worktree <path>", "Show merged prompts for a specific worktree")
-    .action(async (opts: { worktree?: string }) => {
+    .description("Print resolved planner prompts")
+    .action(async () => {
       const pluginConfig = (api as any).pluginConfig as Record<string, unknown> | undefined;
-      clearPromptCache();
-      const loaded = loadPrompts(pluginConfig, opts.worktree);
-
-      if (opts.worktree) {
-        console.log(`\nResolved prompts for worktree: ${opts.worktree}\n`);
-      } else {
-        console.log(`\nGlobal resolved prompts\n`);
-      }
-
+      const loaded = loadPlannerPrompts(pluginConfig);
+      console.log("\nResolved planner prompts\n");
       console.log(JSON.stringify(loaded, null, 2));
       console.log();
     });
@@ -782,142 +786,34 @@ export function registerCli(program: Command, api: OpenClawPluginApi): void {
     .description("Print the resolved prompts.yaml file path")
     .action(async () => {
       const pluginConfig = (api as any).pluginConfig as Record<string, unknown> | undefined;
-      const customPath = pluginConfig?.promptsPath as string | undefined;
-
-      let resolvedPath: string;
-      if (customPath) {
-        resolvedPath = customPath.startsWith("~")
-          ? customPath.replace("~", process.env.HOME ?? "")
-          : customPath;
-      } else {
-        const pluginRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
-        resolvedPath = join(pluginRoot, "prompts.yaml");
-      }
-
+      const resolvedPath = resolvePromptsPath(pluginConfig);
       const exists = existsSync(resolvedPath);
       console.log(`${resolvedPath} ${exists ? "(exists)" : "(not found — using defaults)"}`);
     });
 
   prompts
     .command("validate")
-    .description("Validate prompts.yaml structure (global or per-project)")
-    .option("--worktree <path>", "Validate merged prompts for a specific worktree")
-    .action(async (opts: { worktree?: string }) => {
+    .description("Validate resolved planner prompt structure")
+    .action(async () => {
       const pluginConfig = (api as any).pluginConfig as Record<string, unknown> | undefined;
-      clearPromptCache();
-
       try {
-        const loaded = loadPrompts(pluginConfig, opts.worktree);
+        const loaded = loadPlannerPrompts(pluginConfig);
         const errors: string[] = [];
-
-        if (!loaded.worker?.system) errors.push("Missing worker.system");
-        if (!loaded.worker?.task) errors.push("Missing worker.task");
-        if (!loaded.audit?.system) errors.push("Missing audit.system");
-        if (!loaded.audit?.task) errors.push("Missing audit.task");
-        if (!loaded.rework?.addendum) errors.push("Missing rework.addendum");
-
-        // Check for template variables
-        const requiredVars = ["{{identifier}}", "{{title}}", "{{description}}", "{{worktreePath}}"];
-        for (const v of requiredVars) {
-          if (!loaded.worker.task.includes(v)) {
-            errors.push(`worker.task missing template variable: ${v}`);
-          }
-          if (!loaded.audit.task.includes(v)) {
-            errors.push(`audit.task missing template variable: ${v}`);
-          }
+        const sections = ["system", "interview", "audit_prompt", "welcome", "review"] as const;
+        for (const section of sections) {
+          if (!loaded[section]) errors.push(`Missing planner.${section}`);
         }
-
-        const label = opts.worktree ? `worktree ${opts.worktree}` : "global";
         if (errors.length > 0) {
-          console.log(`\nValidation FAILED (${label}):\n`);
+          console.log("\nValidation FAILED:\n");
           for (const e of errors) console.log(`  - ${e}`);
           console.log();
           process.exitCode = 1;
         } else {
-          console.log(`\nValidation PASSED (${label}) — all sections and template variables present.\n`);
+          console.log("\nValidation PASSED — all planner prompt sections are present.\n");
         }
       } catch (err) {
         console.error(`\nFailed to load prompts: ${err}\n`);
         process.exitCode = 1;
-      }
-    });
-
-  prompts
-    .command("init")
-    .description("Scaffold per-project .claw/prompts.yaml in a worktree")
-    .argument("<worktree-path>", "Path to the worktree")
-    .action(async (worktreePath: string) => {
-      const { mkdirSync, writeFileSync: writeFS } = await import("node:fs");
-      const clawDir = join(worktreePath, ".claw");
-      const promptsFile = join(clawDir, "prompts.yaml");
-
-      if (existsSync(promptsFile)) {
-        console.log(`\n  ${promptsFile} already exists.\n`);
-        return;
-      }
-
-      mkdirSync(clawDir, { recursive: true });
-      writeFS(promptsFile, [
-        "# Per-project prompt overrides for Linear Agent pipeline.",
-        "# Only include sections/fields you want to override.",
-        "# Unspecified fields inherit from the global prompts.yaml.",
-        "#",
-        "# Available sections: worker, audit, rework",
-        "# Template variables: {{identifier}}, {{title}}, {{description}}, {{worktreePath}}, {{tier}}, {{attempt}}, {{gaps}}",
-        "",
-        "# worker:",
-        "#   system: \"Custom system prompt for workers in this project.\"",
-        "#   task: \"Implement issue {{identifier}}: {{title}}\\n\\n{{description}}\\n\\nWorktree: {{worktreePath}}\"",
-        "",
-        "# audit:",
-        "#   system: \"Custom audit system prompt for this project.\"",
-        "",
-        "# rework:",
-        "#   addendum: \"Custom rework addendum for this project.\"",
-        "",
-      ].join("\n"), "utf-8");
-
-      console.log(`\n  Created: ${promptsFile}`);
-      console.log(`  Edit this file to customize prompts for this worktree.\n`);
-    });
-
-  prompts
-    .command("diff")
-    .description("Show differences between global and per-project prompts")
-    .argument("<worktree-path>", "Path to the worktree")
-    .action(async (worktreePath: string) => {
-      const pluginConfig = (api as any).pluginConfig as Record<string, unknown> | undefined;
-      clearPromptCache();
-
-      const global = loadPrompts(pluginConfig);
-      const merged = loadPrompts(pluginConfig, worktreePath);
-
-      const projectFile = join(worktreePath, ".claw", "prompts.yaml");
-      if (!existsSync(projectFile)) {
-        console.log(`\n  No per-project prompts at ${projectFile}`);
-        console.log(`  Run 'openclaw openclaw-linear prompts init ${worktreePath}' to create one.\n`);
-        return;
-      }
-
-      console.log(`\nPrompt diff: global vs ${worktreePath}\n`);
-
-      let hasDiffs = false;
-      for (const section of ["worker", "audit", "rework"] as const) {
-        const globalSection = global[section] as Record<string, string>;
-        const mergedSection = merged[section] as Record<string, string>;
-        for (const [key, val] of Object.entries(mergedSection)) {
-          if (globalSection[key] !== val) {
-            hasDiffs = true;
-            console.log(`  ${section}.${key}:`);
-            console.log(`    global:  ${globalSection[key]?.slice(0, 100)}...`);
-            console.log(`    project: ${val.slice(0, 100)}...`);
-            console.log();
-          }
-        }
-      }
-
-      if (!hasDiffs) {
-        console.log("  No differences — per-project prompts match global.\n");
       }
     });
 

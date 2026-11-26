@@ -1,0 +1,4 @@
+interface:
+  display_name: "Grill Me"
+  short_description: "Clarify scope before implementation planning"
+  default_prompt: "Use $grill-me to clarify this coding request before preparing its implementation plan."

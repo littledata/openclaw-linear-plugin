@@ -16,6 +16,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g @openai/codex@0.144.1 \
+ && corepack enable \
  && npm cache clean --force
 
 # CocoIndex code search (`ccc`): local (no-API-key) AST semantic search over the
