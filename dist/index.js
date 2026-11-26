@@ -468,27 +468,6 @@ export default function register(api) {
             // Don't block on failure — fall through to allow
         }
     });
-    // Narration Guard: catch short "Let me explore..." responses that narrate intent
-    // without actually calling tools, and append a warning for the user.
-    const NARRATION_PATTERNS = [
-        /let me (explore|look|investigate|check|dig|analyze|search|find|review|examine)/i,
-        /i('ll| will) (explore|look into|investigate|check|dig into|analyze|search|find|review)/i,
-        /let me (take a look|dive into|pull up|go through)/i,
-    ];
-    const MAX_SHORT_RESPONSE = 250;
-    api.on("message_sending", (event) => {
-        const text = event?.content ?? "";
-        if (!text || text.length > MAX_SHORT_RESPONSE)
-            return;
-        const isNarration = NARRATION_PATTERNS.some((p) => p.test(text));
-        if (!isNarration)
-            return;
-        api.logger.warn(`Narration guard triggered: "${text.slice(0, 80)}..."`);
-        return {
-            content: text +
-                "\n\n⚠️ _Agent acknowledged but may not have completed the task. Try asking again or rephrase your request._",
-        };
-    });
     // Check CLI availability (Codex, Claude, Gemini)
     const cliChecks = {};
     const defaultBinDir = join(process.env.HOME ?? homedir(), ".npm-global", "bin");

@@ -1994,7 +1994,9 @@ export async function handleLinearWebhook(
           agentId,
           sessionId,
           message,
-          timeoutMs: 5 * 60_000,
+          // Raised from 5 minutes to match the production main profile, where
+          // conversational and triage turns run multi-tool investigations.
+          timeoutMs: 15 * 60_000,
           abortKey: issue.id,
           readOnly: profileRole === "development",
           // Host-sandbox: issue work belongs in the container, never on the box.
@@ -2712,7 +2714,9 @@ export async function handleLinearWebhook(
           agentId,
           sessionId,
           message,
-          timeoutMs: 5 * 60_000,
+          // Raised from 5 minutes to match the production main profile, where
+          // conversational and triage turns run multi-tool investigations.
+          timeoutMs: 15 * 60_000,
           abortKey: issue.id,
           readOnly: promptedProfileRole === "development",
           // Host-sandbox: issue work belongs in the container, never on the box.
