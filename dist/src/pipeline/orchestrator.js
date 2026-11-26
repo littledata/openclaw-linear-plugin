@@ -2159,6 +2159,29 @@ function formatReviewRejection(dispatch, failures, transitionState) {
             : "The ticket requires remediation before review can continue.",
     ].filter(Boolean).join("\n\n");
 }
+/**
+ * A review that could not run (runner, auth, or tooling failure) is not a
+ * verdict. Report it as an error, leave the ticket and its delegation where
+ * they are, and record no remediation, so nothing is rejected or reassigned.
+ */
+async function finishReviewInfrastructureFailure(ctx, dispatch, issue, label, failures) {
+    const reason = failures
+        .filter((failure) => failure.result.infrastructureFailure)
+        .map((failure) => failure.result.reason ?? "review could not run")
+        .join("; ");
+    ctx.api.logger.warn(`[orchestrator] ${dispatch.issueIdentifier} review could not run (${label}): ${reason}`);
+    await ctx.notify("stuck", {
+        identifier: dispatch.issueIdentifier,
+        title: issue.title,
+        status: "stuck",
+        attempt: dispatch.attempt,
+        reason,
+    }).catch(() => { });
+    setStatus(dispatch, `blocked: ${label}`);
+    await endSession(ctx, dispatch, "error", `## Review could not run\n\n${reason}\n\n` +
+        "No verdict was published and the ticket was left where it is. Delegate the reviewer again to retry.");
+    await archiveDispatch(ctx, dispatch, "failed");
+}
 /** Finish a gated workflow failure, preserving findings for the next delegation. */
 async function finishFailedPlan(ctx, dispatch, plan, issue, label, result, reviewRemediation = false, reviewFailures = []) {
     // Persist before the state mutation: with retained delegation, the In
@@ -2314,6 +2337,10 @@ export async function runStatePlan(ctx, dispatch, plan, options = {}) {
                     // one delegation produces all actionable findings in one pass.
                     if (nextPhase?.type === "review")
                         continue;
+                    if (reviewFailures.some((failure) => failure.result.infrastructureFailure)) {
+                        await finishReviewInfrastructureFailure(ctx, dispatch, issue, reviewFailures.map((failure) => failure.label).join(" + "), reviewFailures);
+                        return;
+                    }
                     await publishReviewBundle(ctx, dispatch, reviewRecords, reviewFailures);
                     const combined = {
                         success: false,
@@ -2341,6 +2368,10 @@ export async function runStatePlan(ctx, dispatch, plan, options = {}) {
                 await publishReviewBundle(ctx, dispatch, reviewRecords, reviewFailures);
             }
             if (phase.type === "review" && reviewFailures.length && nextPhase?.type !== "review") {
+                if (reviewFailures.some((failure) => failure.result.infrastructureFailure)) {
+                    await finishReviewInfrastructureFailure(ctx, dispatch, issue, reviewFailures.map((failure) => failure.label).join(" + "), reviewFailures);
+                    return;
+                }
                 const combined = {
                     success: false,
                     reason: reviewFailures

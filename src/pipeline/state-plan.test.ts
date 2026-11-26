@@ -39,7 +39,8 @@ describe("resolveStatePlan — built-in matchers", () => {
     expect(p.phases.map((x) => x.agentId)).toEqual(["apex-reviewer"]);
     expect(p.phases.every((x) => x.gate)).toBe(true);
     expect(p.onSuccess).toBeNull();
-    expect(p.onFailure?.names).toContain("In Progress");
+    // A failed review stays in Code Review; returning it to In Progress is manual.
+    expect(p.onFailure).toBeNull();
   });
 
   it("never falls back to an arbitrary started state for built-in transitions", () => {

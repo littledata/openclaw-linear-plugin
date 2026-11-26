@@ -309,6 +309,105 @@ describe("review verdict recovery", () => {
     clearPlanApproval("issue-1");
   });
 
+  function routedReviewContext() {
+    const emitActivity = vi.fn().mockResolvedValue(undefined);
+    const updateIssue = vi.fn().mockResolvedValue(true);
+    const ctx = {
+      api: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } },
+      linearApi: {
+        getIssueDetails: vi.fn().mockResolvedValue({
+          title: "Review",
+          delegate: { id: "lil-reviewer-id" },
+          team: { id: "team-1" },
+        }),
+        getViewerId: vi.fn().mockResolvedValue("lil-reviewer-id"),
+        emitActivity,
+        createComment: vi.fn().mockResolvedValue("comment-1"),
+        getTeamStates: vi.fn().mockResolvedValue([
+          { id: "state-progress", name: "In Progress", type: "started" },
+          { id: "state-review", name: "Code Review", type: "started" },
+        ]),
+        updateIssue,
+      },
+      notify: vi.fn().mockResolvedValue(undefined),
+      pluginConfig: {
+        delegateRouting: {
+          enabled: true,
+          selfOwner: "review",
+          owners: { delivery: "lil-coder-id", review: "lil-reviewer-id" },
+          stateOwners: { "In Progress": "delivery", "Code Review": "review" },
+        },
+      },
+    } as any;
+    const dispatch = {
+      issueId: "issue-1",
+      issueIdentifier: "CORE-2023",
+      issueTitle: "Review",
+      worktreePath: "/tmp/openclaw-linear-review-test",
+      branch: "CORE-2023/review",
+      tier: "medium",
+      model: "test-model",
+      status: "dispatched",
+      dispatchedAt: "2026-11-26T10:00:00.000Z",
+      attempt: 0,
+      agentSessionId: "session-1",
+      containerName: "openclaw-linear-CORE-2023",
+      containerRepos: ["ld-shopify"],
+      reviewPullRequests: [{
+        url: "https://github.com/littledata/ld-shopify/pull/1942",
+        repoName: "ld-shopify",
+        repository: "littledata/ld-shopify",
+        number: 1942,
+      }],
+    } as any;
+    return { ctx, dispatch, emitActivity, updateIssue };
+  }
+
+  it("leaves a rejected review in Code Review without handing it to the coding agent", async () => {
+    execCodexMock.mockResolvedValueOnce({
+      success: true,
+      output: "The guard is missing.\nREVIEW: fail — add the admin guard",
+    });
+    const { ctx, dispatch, emitActivity, updateIssue } = routedReviewContext();
+
+    await runStatePlan(ctx, dispatch, resolveStatePlan({ name: "Code Review", type: "started" })!);
+
+    expect(publishPullRequestReviewMock).toHaveBeenCalledTimes(1);
+    expect(updateIssue).not.toHaveBeenCalledWith("issue-1", expect.objectContaining({ stateId: expect.anything() }));
+    expect(updateIssue).not.toHaveBeenCalledWith("issue-1", expect.objectContaining({ delegateId: "lil-coder-id" }));
+    const rejection = emitActivity.mock.calls
+      .map((call) => call[1])
+      .find((activity) => activity?.type === "response")?.body;
+    expect(rejection).toContain("add the admin guard");
+    expect(rejection).not.toContain("returned to");
+    clearPlanApproval("issue-1");
+  });
+
+  it("reports a review that could not run without publishing a verdict or moving the ticket", async () => {
+    execCodexMock.mockResolvedValueOnce({
+      success: false,
+      output: "Read-only agent run failed (embedded runner unavailable).",
+    });
+    const { ctx, dispatch, emitActivity, updateIssue } = routedReviewContext();
+
+    await runStatePlan(ctx, dispatch, resolveStatePlan({ name: "Code Review", type: "started" })!);
+
+    expect(publishPullRequestReviewMock).not.toHaveBeenCalled();
+    expect(updateIssue).not.toHaveBeenCalled();
+    expect(getPlanApproval("issue-1")).toBeUndefined();
+    const activities = emitActivity.mock.calls.map((call) => call[1]);
+    expect(activities.some((activity) => activity?.type === "response" && /rejected/.test(activity.body))).toBe(false);
+    expect(activities).toContainEqual(expect.objectContaining({
+      type: "error",
+      body: expect.stringContaining("Review could not run"),
+    }));
+    expect(completeDispatchMock).toHaveBeenCalledWith(
+      "CORE-2023",
+      expect.objectContaining({ status: "failed" }),
+      undefined,
+    );
+  });
+
   it("leaves a successful automated review in Code Review without clearing a late reassignment", async () => {
     execCodexMock
       .mockResolvedValueOnce({ success: true, output: "REVIEW: pass" })

@@ -78,7 +78,7 @@ The current Linear workflow state selects a plan. The built-in defaults are:
 | Current state | Phases | Success | Gated failure |
 |---|---|---|---|
 | Todo / In Progress / another started state | Apex plans and delegates implementation, then self-reviews | Code Review | In Progress |
-| Code Review / another review state | Apex Reviewer | Stay in Code Review for human review | In Progress |
+| Code Review / another review state | Apex Reviewer | Stay in Code Review for human review | Stay in Code Review; moving it back to In Progress is manual |
 | QA / Testing | Proof | Done | Code Review |
 | Done / Canceled | No plan | — | — |
 

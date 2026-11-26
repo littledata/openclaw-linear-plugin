@@ -6,8 +6,8 @@
  *
  *   Todo / In Progress  → Apex plans + routes implementers → they build →
  *                         Apex self-reviews → (on success) move to Code Review
- *   Code Review         → comprehensive Apex code-review gate → (on success) stay put
- *                         for human review, or (on failure) return to In Progress
+ *   Code Review         → comprehensive Apex code-review gate → stay in Code Review
+ *                         on either verdict; returning to In Progress is manual
  *   QA                  → Proof QAs → (on success) move to Done
  *
  * Every mapping is overridable via plugin config `statePlans` (keyed by the
@@ -107,13 +107,17 @@ const IMPLEMENT_PLAN: StatePlan = {
   clearDelegate: true,
 };
 
-/** Code Review → one comprehensive Apex review, then remain for human review. */
+/**
+ * Code Review → one comprehensive Apex review, then remain in Code Review on
+ * either verdict. Sending the ticket back to In Progress (and so to the coding
+ * agent) is a manual decision; the review only publishes its findings.
+ */
 const CODE_REVIEW_PLAN: StatePlan = {
   stateLabel: "code-review",
   title: "code review",
   phases: [{ type: "review", agentId: "apex-reviewer", kind: "review", gate: true }],
   onSuccess: null,
-  onFailure: { names: ["In Progress", "Doing"] },
+  onFailure: null,
   clearDelegate: true,
 };
 
