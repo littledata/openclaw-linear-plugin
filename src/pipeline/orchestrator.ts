@@ -2390,11 +2390,19 @@ async function transitionToTarget(
     );
     const selfDelegateId = selfOwner ? routing.owners?.[selfOwner] : undefined;
     const targetDelegateId = toOwner ? routing.owners?.[toOwner] : undefined;
+    // Manual owners (e.g. the coding agent) are only ever delegated by a person.
+    const manualTarget = Boolean(
+      toOwner &&
+        (routing.manualOwners ?? []).some(
+          (owner) => owner.trim().toLocaleLowerCase() === toOwner.trim().toLocaleLowerCase(),
+        ),
+    );
     const delegateHandoff =
       routing.enabled &&
       selfOwner &&
       toOwner &&
       toOwner !== selfOwner &&
+      !manualTarget &&
       selfDelegateId &&
       targetDelegateId
         ? {

@@ -1975,10 +1975,14 @@ async function transitionToTarget(ctx, dispatch, issue, targetConfig, outcome, o
         const toOwner = resolveDelegateOwnerForState(routing.stateOwners ?? {}, target.name);
         const selfDelegateId = selfOwner ? routing.owners?.[selfOwner] : undefined;
         const targetDelegateId = toOwner ? routing.owners?.[toOwner] : undefined;
+        // Manual owners (e.g. the coding agent) are only ever delegated by a person.
+        const manualTarget = Boolean(toOwner &&
+            (routing.manualOwners ?? []).some((owner) => owner.trim().toLocaleLowerCase() === toOwner.trim().toLocaleLowerCase()));
         const delegateHandoff = routing.enabled &&
             selfOwner &&
             toOwner &&
             toOwner !== selfOwner &&
+            !manualTarget &&
             selfDelegateId &&
             targetDelegateId
             ? {

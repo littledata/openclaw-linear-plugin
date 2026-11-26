@@ -1451,6 +1451,16 @@ export async function handleLinearWebhook(
       ) {
         try {
           const routed = await routeDelegateForState(routing, enrichedIssue, linearApi);
+          if (routed.action === "released") {
+            api.logger.info(
+              `AgentSession ${session.id}: ${stateName} belongs to ${expectedOwner}, which is delegated manually; released ${routed.fromOwner}`,
+            );
+            await linearApi.completeSession(
+              session.id,
+              `No run started: ${stateName} is handled by the ${expectedOwner} agent, which is delegated manually.`,
+            ).catch(() => {});
+            return true;
+          }
           if (routed.action === "transferred") {
             api.logger.info(
               `AgentSession ${session.id}: ${stateName} belongs to ${expectedOwner}; transferred ${routed.fromOwner} → ${routed.toOwner} before dispatch`,
@@ -3145,6 +3155,12 @@ export async function handleLinearWebhook(
         if (routed.action === "transferred") {
           api.logger.info(
             `Issue.update ${issue.identifier ?? issue.id}: ${routed.state} routes ${routed.fromOwner} → ${routed.toOwner}; delegate transferred to ${routed.delegateId}`,
+          );
+          return true;
+        }
+        if (routed.action === "released") {
+          api.logger.info(
+            `Issue.update ${issue.identifier ?? issue.id}: ${routed.state} is owned by ${routed.toOwner}, delegated manually; released ${routed.fromOwner}`,
           );
           return true;
         }

@@ -10,6 +10,12 @@ export interface DelegateRoutingConfig {
   stateOwners?: Record<string, string>;
   /** States where this profile may claim an issue that has no delegate. */
   selfDelegateStates?: string[];
+  /**
+   * Owners that only receive work by hand. When a ticket this profile holds
+   * moves into a state owned by one of them, the profile releases its own
+   * delegation instead of transferring it, and a person delegates the owner.
+   */
+  manualOwners?: string[];
 }
 
 export interface DelegateRoutingIssue {
@@ -22,13 +28,14 @@ export interface DelegateRoutingIssue {
 
 export interface DelegateRoutingApi {
   getIssueDetails: (issueId: string) => Promise<DelegateRoutingIssue>;
-  updateIssue: (issueId: string, input: { delegateId: string }) => Promise<unknown>;
+  updateIssue: (issueId: string, input: { delegateId: string | null }) => Promise<unknown>;
 }
 
 export type DelegateRoutingResult =
   | { action: "disabled" | "ignored" | "unchanged" }
   | { action: "self-delegated"; owner: string; delegateId: string; state: string }
-  | { action: "transferred"; fromOwner: string; toOwner: string; delegateId: string; state: string };
+  | { action: "transferred"; fromOwner: string; toOwner: string; delegateId: string; state: string }
+  | { action: "released"; fromOwner: string; toOwner: string; state: string };
 
 /** Read the routing block from plugin configuration. */
 export function delegateRoutingConfig(cfg?: Record<string, unknown>): DelegateRoutingConfig {
@@ -59,7 +66,8 @@ function includesState(states: string[], state: string): boolean {
 /**
  * Transfer a ticket from this profile to the configured owner for its current
  * workflow state. A ticket currently delegated to this profile can be handed
- * off. An un-delegated ticket can be claimed only when its state is explicitly
+ * off; when the target owner is listed in `manualOwners`, the profile releases
+ * its delegation instead and leaves the hand-off to a person. An un-delegated ticket can be claimed only when its state is explicitly
  * listed in `selfDelegateStates` and this profile owns that state. Human- and
  * peer-delegated tickets are untouched.
  * @param config - routing configuration shared by the cooperating profiles
@@ -115,6 +123,11 @@ export async function routeDelegateForState(
   if (currentDelegateId !== selfDelegateId) return { action: "ignored" };
   if (targetDelegateId === currentDelegateId) {
     return { action: "unchanged" };
+  }
+
+  if (includesState(config.manualOwners ?? [], toOwner)) {
+    await linearApi.updateIssue(issue.id, { delegateId: null });
+    return { action: "released", fromOwner: selfOwner, toOwner, state };
   }
 
   await linearApi.updateIssue(issue.id, { delegateId: targetDelegateId });

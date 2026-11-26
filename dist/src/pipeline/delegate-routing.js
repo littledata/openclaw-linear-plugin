@@ -22,7 +22,8 @@ function includesState(states, state) {
 /**
  * Transfer a ticket from this profile to the configured owner for its current
  * workflow state. A ticket currently delegated to this profile can be handed
- * off. An un-delegated ticket can be claimed only when its state is explicitly
+ * off; when the target owner is listed in `manualOwners`, the profile releases
+ * its delegation instead and leaves the hand-off to a person. An un-delegated ticket can be claimed only when its state is explicitly
  * listed in `selfDelegateStates` and this profile owns that state. Human- and
  * peer-delegated tickets are untouched.
  * @param config - routing configuration shared by the cooperating profiles
@@ -71,6 +72,10 @@ export async function routeDelegateForState(config, issue, linearApi) {
         return { action: "ignored" };
     if (targetDelegateId === currentDelegateId) {
         return { action: "unchanged" };
+    }
+    if (includesState(config.manualOwners ?? [], toOwner)) {
+        await linearApi.updateIssue(issue.id, { delegateId: null });
+        return { action: "released", fromOwner: selfOwner, toOwner, state };
     }
     await linearApi.updateIssue(issue.id, { delegateId: targetDelegateId });
     return {

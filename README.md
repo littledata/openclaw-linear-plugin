@@ -193,7 +193,7 @@ A complete delivery deployment uses three Linear apps/OpenClaw profiles:
 - a delivery profile (LilCoder) with coding enabled and triage disabled;
 - a review profile (LilReviewer) with coding enabled, conversation and triage disabled, and a dedicated Linear OAuth app plus the reviewer GitHub App credentials.
 
-`delegateRouting` makes incorrect delegation self-correcting. Routing is idempotent and conservative: a profile transfers only an issue currently delegated to its own configured Linear app user. Human- and peer-delegated issues are left untouched. An un-delegated issue may be claimed only when the profile explicitly lists its current state in `selfDelegateStates` and `stateOwners` maps that state back to the profile's `selfOwner`.
+`delegateRouting` makes incorrect delegation self-correcting. Owners listed in `manualOwners` are the exception: a profile never hands work to them, it releases its own delegation and a person delegates the next agent. Routing is idempotent and conservative: a profile transfers only an issue currently delegated to its own configured Linear app user. Human- and peer-delegated issues are left untouched. An un-delegated issue may be claimed only when the profile explicitly lists its current state in `selfDelegateStates` and `stateOwners` maps that state back to the profile's `selfOwner`.
 
 Example shared routing policy:
 
@@ -737,7 +737,7 @@ Each `githubApps.<role>` requires `appId`, `installationId`, and `privateKeyPath
 | `coding` | enabled | `{enabled}` coding/delegation capability. |
 | `conversational` | enabled | `{enabled,agentId,role,redirectOwners,handoffPath,systemPromptPath,extraToolsDeny,allowHostRuntime,commentReply}` AgentSession-conversation capability. `role` enables the enforced LilAgent/LilCoder boundary; development turns are read-only. |
 | `triage` | disabled | `{enabled,agentId,contextSettleMs,mirrorToSyncedSlackThread,clearDelegateOnFinish}` delegated triage capability; agent defaults to `sift`, intake settling to 5 seconds, Slack mirroring to off, and delegate release after successful completion. |
-| `delegateRouting` | disabled | `{enabled,selfOwner,owners,stateOwners,selfDelegateStates}` multi-profile state transfer and opt-in self-delegation policy. A typical policy uses `triage`, `delivery`, and `review` owners. |
+| `delegateRouting` | disabled | `{enabled,selfOwner,owners,stateOwners,selfDelegateStates,manualOwners}` multi-profile state transfer and opt-in self-delegation policy. Owners in `manualOwners` (for example `delivery`) are never delegated automatically: a profile entering one of their states releases its own delegation instead. A typical policy uses `triage`, `delivery`, and `review` owners. |
 | `codingSessionManagement` | disabled | `{enabled,owner,handoffPath}` LilAgent-to-LilCoder native session handoff. `owner` defaults to `delivery`; both profiles must share `handoffPath`. |
 
 If triage and coding are both enabled on one profile, triage-capable delegation routing takes precedence where its handler matches. Separate profiles are recommended for distinct Linear app identities.

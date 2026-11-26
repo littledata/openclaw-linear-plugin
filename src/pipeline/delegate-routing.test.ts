@@ -73,6 +73,42 @@ describe("routeDelegateForState", () => {
     });
   });
 
+  it("releases instead of handing work to a manual owner, but still hands off to others", async () => {
+    const owners = {
+      triage: "lil-agent-id",
+      delivery: "lil-coder-id",
+      review: "lil-reviewer-id",
+    };
+    const stateOwners = {
+      Triage: "triage",
+      "In Progress": "delivery",
+      "In Code Review": "review",
+    };
+    const updateIssue = vi.fn().mockResolvedValue({});
+
+    const fromReviewer = await routeDelegateForState(
+      { enabled: true, selfOwner: "review", owners, stateOwners, manualOwners: ["delivery"] },
+      { id: "issue-manual", delegateId: "lil-reviewer-id", state: { name: "In Progress" } },
+      { getIssueDetails: vi.fn(), updateIssue },
+    );
+    const toReviewer = await routeDelegateForState(
+      { enabled: true, selfOwner: "delivery", owners, stateOwners, manualOwners: ["delivery"] },
+      { id: "issue-manual", delegateId: "lil-coder-id", state: { name: "In Code Review" } },
+      { getIssueDetails: vi.fn(), updateIssue },
+    );
+
+    expect(fromReviewer).toEqual({
+      action: "released",
+      fromOwner: "review",
+      toOwner: "delivery",
+      state: "In Progress",
+    });
+    expect(toReviewer).toMatchObject({ action: "transferred", toOwner: "review" });
+    expect(updateIssue).toHaveBeenNthCalledWith(1, "issue-manual", { delegateId: null });
+    expect(updateIssue).toHaveBeenNthCalledWith(2, "issue-manual", { delegateId: "lil-reviewer-id" });
+    expect(updateIssue).not.toHaveBeenCalledWith("issue-manual", { delegateId: "lil-coder-id" });
+  });
+
   it("resolves state owners case-insensitively", () => {
     expect(resolveDelegateOwnerForState(
       { "In Code Review": "review" },
