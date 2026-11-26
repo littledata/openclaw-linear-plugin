@@ -157,13 +157,14 @@ export function installSkills(
         ? join(bundledSkillsDir, skill)
         : join(sourceDir, "team", agent.tononeAgent, "skills", skill);
       const sharedTononeSkillDir = join(sourceDir, "skills", skill);
-      // Tonone-backed agents may also bind package-owned workflow skills. This
-      // lets Apex receive `grill-me` without forking its upstream persona or
-      // copying the skill into the Tonone checkout.
-      const bundledFallbackDir = join(bundledSkillsDir, skill);
-      const srcSkillDir = [primarySkillDir, sharedTononeSkillDir, bundledFallbackDir]
+      // Package-owned skills win over Tonone's copy of the same name. This lets
+      // Apex receive `grill-me` without forking its upstream persona, and lets
+      // the package pin local policy (e.g. `apex-review` approval rules) so a
+      // re-provision installs it instead of the upstream Tonone version.
+      const bundledSkillDir = join(bundledSkillsDir, skill);
+      const srcSkillDir = [bundledSkillDir, primarySkillDir, sharedTononeSkillDir]
         .find((candidate) => existsSync(join(candidate, "SKILL.md")))
-        ?? bundledFallbackDir;
+        ?? bundledSkillDir;
       const srcSkillMd = join(srcSkillDir, "SKILL.md");
       if (!existsSync(srcSkillMd)) {
         missing.push(skill);

@@ -148,6 +148,23 @@ describe("installSkills", () => {
     expect(readFileSync(join(dest, "grill-me", "SKILL.md"), "utf8")).toContain("# Grill Me");
   });
 
+  it("prefers a package-bundled skill over the Tonone skill of the same name", () => {
+    const bundle = join(source, "bundle");
+    const bundledSkill = join(bundle, "apex-plan");
+    mkdirSync(bundledSkill, { recursive: true });
+    writeFileSync(
+      join(bundledSkill, "SKILL.md"),
+      "---\nname: apex-plan\ndescription: Local policy\n---\n# Local Apex Plan",
+    );
+
+    const result = installSkills(source, roster, dest, undefined, bundle);
+
+    expect(result.installed).toEqual(["apex-plan"]);
+    const installedMd = readFileSync(join(dest, "apex-plan", "SKILL.md"), "utf8");
+    expect(installedMd).toContain("# Local Apex Plan");
+    expect(installedMd).not.toContain("Scope the work.");
+  });
+
   it("installs a shared top-level Tonone skill", () => {
     const sharedSkill = join(source, "skills", "relay-ship");
     mkdirSync(sharedSkill, { recursive: true });

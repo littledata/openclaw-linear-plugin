@@ -9,6 +9,7 @@ standard OpenClaw `SKILL.md`. Deploy by placing under the OpenClaw skills root
 | sift-triage | CORE/EXP ticket investigation, similarity, routing, and escalation | no |
 | lilagent-coding-sessions | Mentionable LilAgent control plane for LilCoder sessions | delegates only |
 | apex | Engineering lead — plan + review | no (coordinates) |
+| apex-review | Apex Reviewer policy: security review always, code review except ld-shopify admin-only PRs, approve only with zero findings. Overrides Tonone's `apex-review` on provision. | no (read-only) |
 | helm | Product — feature idea → brief | no |
 | lumen | Product analytics — metrics/tracking spec | delegates |
 | spine | Backend | via `cli_codex` |
