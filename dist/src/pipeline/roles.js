@@ -105,6 +105,7 @@ export const ROLES = {
         kind: "review",
         verdictTag: "SECURITY",
         reviewStyle: "comment",
+        publishOnlyBlocking: true,
         summary: "the security reviewer — you audit the change for authz, secrets, injection, and supply-chain risk.",
     },
     proof: {

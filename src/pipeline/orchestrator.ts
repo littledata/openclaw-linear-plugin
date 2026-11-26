@@ -1725,7 +1725,17 @@ async function shipImplementation(
 function reviewAuditFocus(role: RoleDef): string {
   switch (role.id) {
     case "warden":
-      return "Audit this change for security issues: authz/authn, secrets, injection, unsafe deserialization, and supply-chain risk.";
+      return [
+        "Security-gate this change. Fail it ONLY for an exploitable vulnerability that the diff introduces or exposes,",
+        "with a concrete attack path an attacker or a lower-privileged user could actually follow: authentication or",
+        "authorization bypass, privilege escalation, injection (SQL/NoSQL/command/template), credential or secret",
+        "exposure, cross-tenant or cross-environment data access, SSRF, remote code execution, unsafe deserialization,",
+        "or a malicious/compromised dependency. Name the attack path in one sentence.",
+        "Everything else is NOT a finding and must not be posted: hardening or defense-in-depth suggestions, best",
+        "practices, missing logging or audit detail, validation that only affects trusted staff input, correctness,",
+        "design, style, tests, or theoretical issues with no reachable path. These rules override any broader",
+        "checklist in your guidance.",
+      ].join(" ");
     case "proof":
       return "QA this change against the issue's acceptance criteria. Run the test suite. Check edge cases and regressions.";
     case "apex":
@@ -2051,6 +2061,7 @@ async function runReviewPhase(
     repos: (dispatch.containerRepos ?? []).map((r) => ({ name: r, workdir: repoWorkdir(r) })),
     kind,
     reviewStyle: role.reviewStyle,
+    publishOnlyBlocking: role.publishOnlyBlocking,
     inlineComments: role.inlineComments,
     verdictTag: role.verdictTag,
     pullRequests: (dispatch.reviewPullRequests ?? []).map((pr) => ({ repoName: pr.repoName, url: pr.url })),
@@ -2883,8 +2894,12 @@ export async function runStatePlan(
         if (phase.type === "review") {
           reviewFailures.push({ label, result });
           // Run the complete configured review bundle (e.g. Warden + Apex) so
-          // one delegation produces all actionable findings in one pass.
-          if (nextPhase?.type === "review") continue;
+          // one delegation produces all actionable findings in one pass, but
+          // never run an approving reviewer after a gated failure: it publishes
+          // its own APPROVE and could approve over the blocking finding.
+          const nextPhaseApproves = nextPhase?.type === "review"
+            && resolveRole(phaseAgentId(nextPhase) ?? "")?.reviewStyle === "approve";
+          if (nextPhase?.type === "review" && !nextPhaseApproves) continue;
           if (reviewFailures.some((failure) => failure.result.infrastructureFailure)) {
             await finishReviewInfrastructureFailure(
               ctx,

@@ -55,6 +55,11 @@ export interface RoleDef {
    * Apex Reviewer). Undefined for non-review roles.
    */
   reviewStyle?: "comment" | "approve";
+  /**
+   * Publish to the PR only when blocking (Warden): a passing review posts
+   * nothing, a failing one posts a single REQUEST_CHANGES with the findings.
+   */
+  publishOnlyBlocking?: boolean;
   /** Reviewer leaves inline line-level comments (Apex Reviewer). */
   inlineComments?: boolean;
   /**
@@ -150,6 +155,7 @@ export const ROLES: Record<string, RoleDef> = {
     kind: "review",
     verdictTag: "SECURITY",
     reviewStyle: "comment",
+    publishOnlyBlocking: true,
     summary: "the security reviewer — you audit the change for authz, secrets, injection, and supply-chain risk.",
   },
   proof: {

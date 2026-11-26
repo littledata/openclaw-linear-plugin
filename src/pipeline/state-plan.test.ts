@@ -36,7 +36,7 @@ describe("resolveStatePlan — built-in matchers", () => {
 
   it("maps In Review → code-review gates (checked before implement)", () => {
     const p = resolveStatePlan({ name: "In Review", type: "started" })!;
-    expect(p.phases.map((x) => x.agentId)).toEqual(["apex-reviewer"]);
+    expect(p.phases.map((x) => x.agentId)).toEqual(["warden", "apex-reviewer"]);
     expect(p.phases.every((x) => x.gate)).toBe(true);
     expect(p.onSuccess).toBeNull();
     // A failed review stays in Code Review; returning it to In Progress is manual.

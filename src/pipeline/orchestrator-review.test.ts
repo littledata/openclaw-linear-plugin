@@ -364,10 +364,12 @@ describe("review verdict recovery", () => {
   }
 
   it("leaves a rejected review in Code Review without handing it to the coding agent", async () => {
-    execCodexMock.mockResolvedValueOnce({
-      success: true,
-      output: "The guard is missing.\nREVIEW: fail — add the admin guard",
-    });
+    execCodexMock
+      .mockResolvedValueOnce({ success: true, output: "SECURITY: pass" })
+      .mockResolvedValueOnce({
+        success: true,
+        output: "The guard is missing.\nREVIEW: fail — add the admin guard",
+      });
     const { ctx, dispatch, emitActivity, updateIssue } = routedReviewContext();
 
     await runStatePlan(ctx, dispatch, resolveStatePlan({ name: "Code Review", type: "started" })!);
@@ -380,6 +382,24 @@ describe("review verdict recovery", () => {
       .find((activity) => activity?.type === "response")?.body;
     expect(rejection).toContain("add the admin guard");
     expect(rejection).not.toContain("returned to");
+    clearPlanApproval("issue-1");
+  });
+
+  it("never runs the approving reviewer after Warden blocks, and keeps Warden silent on a pass", async () => {
+    execCodexMock.mockResolvedValueOnce({
+      success: true,
+      output: "An unauthenticated caller can read any tenant's orders via the new route.\nSECURITY: fail — cross-tenant read on /orders",
+    });
+    const { ctx, dispatch, updateIssue } = routedReviewContext();
+
+    await runStatePlan(ctx, dispatch, resolveStatePlan({ name: "Code Review", type: "started" })!);
+
+    expect(execCodexMock).toHaveBeenCalledTimes(1);
+    const wardenPrompt = execCodexMock.mock.calls[0][0].prompt as string;
+    expect(wardenPrompt).toContain("Security-gate this change");
+    expect(wardenPrompt).toContain("If nothing meets the blocking bar, post nothing at all to the PR");
+    expect(wardenPrompt).not.toContain("Post your findings as a review COMMENT");
+    expect(updateIssue).not.toHaveBeenCalledWith("issue-1", expect.objectContaining({ stateId: expect.anything() }));
     clearPlanApproval("issue-1");
   });
 
@@ -410,8 +430,8 @@ describe("review verdict recovery", () => {
 
   it("leaves a successful automated review in Code Review without clearing a late reassignment", async () => {
     execCodexMock
-      .mockResolvedValueOnce({ success: true, output: "REVIEW: pass" })
-      .mockResolvedValueOnce({ success: true, output: "SECURITY: pass" });
+      .mockResolvedValueOnce({ success: true, output: "SECURITY: pass" })
+      .mockResolvedValueOnce({ success: true, output: "REVIEW: pass" });
     resolveReviewerThreadsMock.mockResolvedValueOnce({
       status: 0,
       stdout: JSON.stringify({ reviewer: "lilreviewer", resolved: 3 }),
@@ -485,14 +505,15 @@ describe("review verdict recovery", () => {
       resolveStatePlan({ name: "Code Review", type: "started" })!,
     );
 
-    expect(execCodexMock).toHaveBeenCalledTimes(1);
-    expect(execCodexMock.mock.calls[0][0].prompt).toContain(
+    expect(execCodexMock).toHaveBeenCalledTimes(2);
+    expect(execCodexMock.mock.calls[0][0].prompt).toContain("Security-gate this change");
+    expect(execCodexMock.mock.calls[1][0].prompt).toContain(
       "the orchestrator will resolve your addressed threads",
     );
-    expect(execCodexMock.mock.calls[0][0].prompt).toContain(
+    expect(execCodexMock.mock.calls[1][0].prompt).toContain(
       "Independent code review, then final readiness gate",
     );
-    expect(execCodexMock.mock.calls[0][0].prompt).toContain(
+    expect(execCodexMock.mock.calls[1][0].prompt).toContain(
       "Another reviewer's pending approval, change request, or unresolved thread is evidence to inspect, never a reason by itself",
     );
     expect(inspectPullRequestReadinessMock).toHaveBeenCalledTimes(2);
@@ -620,7 +641,9 @@ describe("review verdict recovery", () => {
   });
 
   it("starts the substantive code review while required checks are pending", async () => {
-    execCodexMock.mockResolvedValueOnce({ success: true, output: "REVIEW: pass" });
+    execCodexMock
+      .mockResolvedValueOnce({ success: true, output: "SECURITY: pass" })
+      .mockResolvedValueOnce({ success: true, output: "REVIEW: pass" });
     inspectPullRequestReadinessMock.mockResolvedValue({
       snapshot: { url: "https://github.com/littledata/repo/pull/2" },
       blockers: [],
@@ -664,9 +687,9 @@ describe("review verdict recovery", () => {
 
     await runStatePlan(ctx, dispatch, resolveStatePlan({ name: "Code Review", type: "started" })!);
 
-    expect(execCodexMock).toHaveBeenCalledTimes(1);
-    expect(execCodexMock.mock.calls[0][0].prompt).toContain("Checks still running");
-    expect(execCodexMock.mock.calls[0][0].prompt).toContain("do not postpone review");
+    expect(execCodexMock).toHaveBeenCalledTimes(2);
+    expect(execCodexMock.mock.calls[1][0].prompt).toContain("Checks still running");
+    expect(execCodexMock.mock.calls[1][0].prompt).toContain("do not postpone review");
     expect(emitActivity).not.toHaveBeenCalledWith(
       "session-pending",
       expect.objectContaining({ type: "elicitation" }),

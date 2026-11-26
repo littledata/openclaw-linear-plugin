@@ -32,14 +32,14 @@ git diff --numstat "$BASE_SHA"..HEAD | awk '{a+=$1;d+=$2} END{print a+d}'   # LI
 git diff --name-only "$BASE_SHA"..HEAD
 ```
 
-Classify changed files into lenses: **security** (auth, secrets, input handling, deps, IaC, CI) -> warden; **backend/API** (handlers, services, queries, perf, concurrency) -> spine; **data** (schema, migrations, SQL, pipelines, models) -> flux; **tests** (test files, or code changed with no test change) -> proof. Skip a code-review lens (spine, flux, proof) with nothing in its domain (no schema/migration/SQL -> skip flux) and print one line saying so.
+Classify changed files into code-review lenses (security is Warden's separate step, not a lens here): **backend/API** (handlers, services, queries, perf, concurrency) -> spine; **data** (schema, migrations, SQL, pipelines, models) -> flux; **tests** (test files, or code changed with no test change) -> proof. Skip a code-review lens (spine, flux, proof) with nothing in its domain (no schema/migration/SQL -> skip flux) and print one line saying so.
 
 1a. **Required reviews.** Every PR gets two reviews:
 
-- **Security review** (the security lens, `warden`). Never skipped. Always dispatch `warden` over the **full** changed-file list, whatever the diff size and whether or not any file looks security-relevant.
+- **Security review.** Warden runs it as a separate pipeline step **before you**, and you are only invoked when it found nothing exploitable. Do not repeat it, do not dispatch `warden`, and do not raise security hardening points yourself.
 - **Code review** (the backend, data and tests lenses plus your own cross-cutting correctness and design pass). Required, except for the ld-shopify admin-only case below.
 
-**ld-shopify admin-only exemption.** When the repo is `littledata/ld-shopify` and **every** file from `git diff --name-only` is admin-only by the rules below, skip the code review and run the security review only. The test is whether a change reaches anything outside the admin app and admin API, not whether its path contains "admin".
+**ld-shopify admin-only exemption.** When the repo is `littledata/ld-shopify` and **every** file from `git diff --name-only` is admin-only by the rules below, skip the code review entirely: no lenses, no comments, no findings. Warden has already passed it, so APPROVE straight away (see **Publishing the verdict**). The test is whether a change reaches anything outside the admin app and admin API, not whether its path contains "admin".
 
 Admin by path (any file under these):
 
@@ -67,15 +67,15 @@ An **admin collection/model** is one that only admin code uses: grep `server/src
 
 Any other path (for example root `package.json` or `yarn.lock`, other `server/prisma/schema/*`, `client/`, `design-system/`, `shared/` outside `shared/types/admin/`, other `server/src/modules/*` such as `billing`, other `server/scripts/*` or `server/test/support/*`, `infra/`, `e2e/`, CI config), or a file list you could not determine, means the full code review runs. Print exactly one line either way: `code review: skipped — ld-shopify admin-only (<n> files)` or `code review: required — <first non-admin path and why>`.
 
-2. **Choose the mode by size.** The size modes apply to the code review only; the security review always goes to `warden`.
+2. **Choose the mode by size** (code review only).
 
 | Condition                                                     | Mode                                                                                                          |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| LINES < 50                                                    | **Single pass**: you review the code-review lenses yourself, no agents (still dispatch `warden` for security). Fan-out costs more than it finds on a small diff. |
+| LINES < 50                                                    | **Single pass**: you review the code-review lenses yourself, no agents. Fan-out costs more than it finds on a small diff. |
 | LINES >= 50                                                   | **Fan-out** (step 3)                                                                                          |
 | LINES > 200, any CRITICAL after merge, or user passed `--red` | add **independent evidence review** (step 5)                                                                                |
 
-3. **Fan-out — one message, parallel Agent calls.** Dispatch every non-skipped lens in a single message: `tonone:warden`, `tonone:spine`, `tonone:flux`, `tonone:proof`. Each prompt contains: `BASE_SHA`, the file list for that lens plus the diff command, the lens, the schema (below), and this NOT-list:
+3. **Fan-out — one message, parallel Agent calls.** Dispatch every non-skipped lens in a single message: `tonone:spine`, `tonone:flux`, `tonone:proof`. Each prompt contains: `BASE_SHA`, the file list for that lens plus the diff command, the lens, the schema (below), and this NOT-list:
 
 - Do not fix anything or edit files. Read-only.
 - Do not report outside your lens; another lens owns it.
@@ -130,16 +130,16 @@ Rules it enforces (apply by hand if the helper is unavailable): drop findings wi
 | **BLOCK**     | any undisputed CRITICAL                                            |
 | **FIX-FIRST** | any undisputed HIGH, or a CRITICAL that is disputed and unresolved |
 | **CHANGES**   | any other undisputed finding (MEDIUM or LOW), or a disputed one that is unresolved |
-| **SHIP**      | zero findings remain from every review that ran, and the security review completed |
+| **SHIP**      | zero findings remain from the code review, or the code review was skipped as ld-shopify admin-only |
 
 Be direct: "do not ship until W1 is fixed" or "no findings — ships".
 
 **Publishing the verdict on GitHub.** Approve only when you have nothing to raise.
 
-- **APPROVE** only on **SHIP**: zero findings of any severity remain after merging and false-positive filtering, there are no unresolved disputes, and the security review (`warden`) actually returned. There is no "approve with caveats". End with `REVIEW: pass`.
+- **APPROVE** only on **SHIP**: zero code-review findings of any severity remain after merging and false-positive filtering and there are no unresolved disputes, or the PR is ld-shopify admin-only. There is no "approve with caveats". End with `REVIEW: pass`.
 - **Everything else** (BLOCK, FIX-FIRST, CHANGES): REQUEST_CHANGES, with each finding as an inline comment. End with `REVIEW: fail — <top finding>`.
-- If the security review was skipped, timed out or was unparseable, never approve. Publish REQUEST_CHANGES and end with `REVIEW: fail — security review did not complete`.
-- The ld-shopify admin-only exemption removes only the code review. It never lowers the bar for approval: an admin-only PR is approved only when the security review returns zero findings.
+- Warden's security gate already passed before you were invoked; the pipeline never runs you after a Warden block. Do not re-check security or comment on it.
+- For an ld-shopify admin-only PR: no code review, no inline comments, no findings. Publish APPROVE with a one-line body (`Admin-only change; Warden security gate passed.`) and end with `REVIEW: pass`.
 
 7. **Usage receipt.** One line per agent: lens, findings kept/dropped, tokens and duration if the Agent result reports them, else `unknown`. Never invent numbers. Single-pass mode prints `1 pass, no agents`.
 

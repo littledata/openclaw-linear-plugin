@@ -108,14 +108,19 @@ const IMPLEMENT_PLAN: StatePlan = {
 };
 
 /**
- * Code Review → one comprehensive Apex review, then remain in Code Review on
- * either verdict. Sending the ticket back to In Progress (and so to the coding
- * agent) is a manual decision; the review only publishes its findings.
+ * Code Review → Warden security gate, then Apex Reviewer (code review and the
+ * approval decision). A Warden block ends the review before Apex Reviewer runs,
+ * so nothing can be approved over an exploitable finding. The ticket stays in
+ * Code Review on either verdict; sending it back to In Progress (and so to the
+ * coding agent) is a manual decision.
  */
 const CODE_REVIEW_PLAN: StatePlan = {
   stateLabel: "code-review",
   title: "code review",
-  phases: [{ type: "review", agentId: "apex-reviewer", kind: "review", gate: true }],
+  phases: [
+    { type: "review", agentId: "warden", kind: "review", gate: true },
+    { type: "review", agentId: "apex-reviewer", kind: "review", gate: true },
+  ],
   onSuccess: null,
   onFailure: null,
   clearDelegate: true,

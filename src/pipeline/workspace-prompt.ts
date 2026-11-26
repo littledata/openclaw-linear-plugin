@@ -26,6 +26,8 @@ export interface WorkspacePromptOptions {
   kind: ProvisionKind;
   /** Reviewer publication style (review/qa only): "comment" or "approve". */
   reviewStyle?: ReviewStyle;
+  /** Publish only a blocking verdict; a pass posts nothing (Warden). */
+  publishOnlyBlocking?: boolean;
   /** Reviewer leaves inline line-level comments (apex-reviewer). */
   inlineComments?: boolean;
   /** Verdict tag the orchestrator gates on (e.g. "SECURITY", "REVIEW", "QA"). */
@@ -81,6 +83,14 @@ function reviewPublicationBlock(opts: WorkspacePromptOptions): string {
       "   conflicts, draft/closed state, or an out-of-date base branch. If the code otherwise passes, a remaining",
       "   final readiness finding may be the fallback reason to REQUEST_CHANGES; it must never replace the review.",
       "If inline line mapping fails, fall back to a review with just body + event.",
+    );
+  } else if (opts.publishOnlyBlocking) {
+    lines.push(
+      "Publish ONLY when you are blocking. If nothing meets the blocking bar, post nothing at all to the PR —",
+      "no comment, no review, no summary — and just return your passing verdict.",
+      "When blocking, post exactly one review with only the blocking findings, each with its attack path:",
+      '- container_exec: gh pr review <pr-url> --request-changes --body "<findings>"',
+      "Never run `gh pr review --approve` and never post a --comment review — approval is not your call.",
     );
   } else {
     lines.push(
