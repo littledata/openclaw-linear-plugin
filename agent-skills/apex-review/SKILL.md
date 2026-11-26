@@ -39,7 +39,9 @@ Classify changed files into lenses: **security** (auth, secrets, input handling,
 - **Security review** (the security lens, `warden`). Never skipped. Always dispatch `warden` over the **full** changed-file list, whatever the diff size and whether or not any file looks security-relevant.
 - **Code review** (the backend, data and tests lenses plus your own cross-cutting correctness and design pass). Required, except for the ld-shopify admin-only case below.
 
-**ld-shopify admin-only exemption.** When the repo is `littledata/ld-shopify` and **every** file from `git diff --name-only` is under one of these paths, skip the code review and run the security review only:
+**ld-shopify admin-only exemption.** When the repo is `littledata/ld-shopify` and **every** file from `git diff --name-only` is admin-only by the rules below, skip the code review and run the security review only. The test is whether a change reaches anything outside the admin app and admin API, not whether its path contains "admin".
+
+Admin by path (any file under these):
 
 ```
 admin-web/
@@ -51,9 +53,19 @@ server/test/modules/admin/
 server/test/modules/admin-pod/
 server/test/modules/admin-console/
 shared/types/admin/
+server/prisma/schema/Admin.prisma
+server/scripts/admin-*
+server/test/support/admin-*
 ```
 
-Any other path (for example root `package.json` or `yarn.lock`, `client/`, `design-system/`, `shared/` outside `shared/types/admin/`, other `server/src/modules/*` such as `billing`, `infra/`, `e2e/`, CI config), or a file list you could not determine, means the full code review runs. Print exactly one line either way: `code review: skipped — ld-shopify admin-only (<n> files)` or `code review: required — <first non-admin path>`.
+Admin by content (shared folders, so verify before counting them):
+
+An **admin collection/model** is one that only admin code uses: grep `server/src` for it and confirm every hit is under the admin paths above. The `Admin*` models (`AdminUser`, `AdminGroup`, `AdminAuditLog`, `AdminMcpToken`) qualify. `StoreFeatureFlag` does not: the main app reads it in `server/src/modules/shop/shop-features.service.ts`.
+
+- **Migrations** (`server/migrations/files/*`) and their tests (`server/test/migrations/*`): admin only if every collection the migration reads or writes is an admin collection. Check the actual `collection('…')` calls. A migration touching any other collection, or one whose collections you cannot determine, is not admin.
+- **`server/prisma/schema/Admin.prisma`**: admin only if the diff changes admin models alone. A change to a model the main app uses (such as `StoreFeatureFlag`) is not admin.
+
+Any other path (for example root `package.json` or `yarn.lock`, other `server/prisma/schema/*`, `client/`, `design-system/`, `shared/` outside `shared/types/admin/`, other `server/src/modules/*` such as `billing`, other `server/scripts/*` or `server/test/support/*`, `infra/`, `e2e/`, CI config), or a file list you could not determine, means the full code review runs. Print exactly one line either way: `code review: skipped — ld-shopify admin-only (<n> files)` or `code review: required — <first non-admin path and why>`.
 
 2. **Choose the mode by size.** The size modes apply to the code review only; the security review always goes to `warden`.
 
