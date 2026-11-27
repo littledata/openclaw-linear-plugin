@@ -235,6 +235,13 @@ function buildDateContext() {
     });
     return `[Current date/time: ${human} (${iso})]`;
 }
+/** Activity sink for embedded runs that have no Linear AgentSession. */
+function silentStreaming(sessionId) {
+    return {
+        linearApi: { emitActivity: async () => { } },
+        agentSessionId: sessionId,
+    };
+}
 /**
  * Single attempt to run an agent (no retry logic).
  */
@@ -246,10 +253,13 @@ async function runAgentOnce(params) {
     const wdConfig = resolveWatchdogConfig(agentId, pluginConfig);
     const timeoutMs = params.timeoutMs ?? wdConfig.maxTotalMs;
     api.logger.info(`Dispatching agent ${agentId} for session ${sessionId} (timeout=${Math.round(timeoutMs / 1000)}s, inactivity=${Math.round(wdConfig.inactivityMs / 1000)}s${readOnly ? ", mode=READ_ONLY" : ""})`);
-    // Try embedded runner first (has streaming callbacks)
-    if (streaming) {
+    // Try embedded runner first (has streaming callbacks). A read-only run with
+    // no Linear session (e.g. a ticketless PR review) still needs the embedded
+    // runner for its tool policy, so it runs with a silent activity sink.
+    const embeddedStreaming = streaming ?? (readOnly ? silentStreaming(sessionId) : undefined);
+    if (embeddedStreaming) {
         try {
-            return await runEmbedded(api, agentId, sessionId, message, timeoutMs, streaming, wdConfig.inactivityMs, readOnly, toolsDeny, abortKey, extraSystemPrompt);
+            return await runEmbedded(api, agentId, sessionId, message, timeoutMs, embeddedStreaming, wdConfig.inactivityMs, readOnly, toolsDeny, abortKey, extraSystemPrompt);
         }
         catch (err) {
             // Read-only mode MUST NOT fall back to subprocess — subprocess runs a

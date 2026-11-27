@@ -452,6 +452,33 @@ describe("embedded tool activity projection", () => {
     expect(runEmbeddedAgent).toHaveBeenCalledOnce();
   });
 
+  it("runs a read-only agent with no Linear session through the embedded runner", async () => {
+    const api = createApi() as any;
+    const runEmbeddedAgent = vi.fn().mockResolvedValue({
+      payloads: [{ text: "SECURITY: pass" }],
+      meta: {},
+    });
+    api.runtime.agent = {
+      defaults: { provider: "openrouter", model: "test-model" },
+      resolveAgentWorkspaceDir: vi.fn(() => "/workspace/test"),
+      resolveAgentDir: vi.fn(() => "/profile/agents/test/agent"),
+      session: { resolveStorePath: () => "/tmp/warden/sessions/sessions.json", patchSessionEntry: async ({ fallbackEntry }: any) => fallbackEntry },
+      runEmbeddedAgent,
+    };
+
+    const result = await runAgent({
+      api,
+      agentId: "warden",
+      sessionId: "linear-warden-PR-ld-shopify-1942-0",
+      issueIdentifier: "PR-ld-shopify-1942",
+      message: "review",
+      readOnly: true,
+    });
+
+    expect(runEmbeddedAgent).toHaveBeenCalledOnce();
+    expect(result.output).not.toMatch(/requires the embedded runner/);
+  });
+
   it("emits one ephemeral start and one completed action paired by toolCallId", async () => {
     const api = createApi() as any;
     const emitActivity = vi.fn().mockResolvedValue(undefined);
