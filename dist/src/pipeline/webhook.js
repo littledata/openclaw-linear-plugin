@@ -22,7 +22,10 @@ import { getPlanApproval, savePlanApproval, isApprovalReply, isReusePlanReply, }
 import { runStatePlan } from "./orchestrator.js";
 import { resolveStatePlan, isReviewOnlyPlan, statePlanStartMessage, } from "./state-plan.js";
 import { gatherPriorWork, synthesizePriorContext } from "./prior-work.js";
-import { collectReviewPullRequests, resolveReviewTargets } from "./review-context.js";
+import { collectReviewPullRequests, parseGitHubPullRequestUrl, resolveReviewTargets, } from "./review-context.js";
+import { ReviewRequestConflictError, claimIssueReviewRequest, findActiveIssueReviewRequest, finishReviewRequest, reviewRequestMailboxPath, reviewRequestsConfig, saveIssueReviewRequest, } from "./review-request-mailbox.js";
+import { extractPullRequestUrls, isReviewQuestion } from "./review-mention.js";
+import { codeReviewPlan } from "./review-request-service.js";
 import { clearLegacyResumeState } from "./legacy-resume-state.js";
 import { runGrillStep } from "./grill.js";
 import { ensureClawDir, readManifest, updateManifest, writeManifest, writeDispatchMemory, resolveOrchestratorWorkspace } from "./artifacts.js";
@@ -1117,13 +1120,61 @@ export async function handleLinearWebhook(api, req, res) {
         const incomingConversationHandoff = incomingProfileHandoff?.kind === "conversation"
             ? incomingProfileHandoff
             : undefined;
+        // LilReviewer: a review requested through review_requests (delegation with
+        // a mailbox entry) or an @mention runs the Code Review plan in this session
+        // regardless of the issue's workflow state, so it must be handled before
+        // state-owner routing can release the delegate.
+        const reviewConfig = reviewRequestsConfig(pluginConfig);
+        const reviewMailbox = reviewRequestMailboxPath(pluginConfig);
+        if (reviewConfig.consume && isDelegationSession && !incomingProfileHandoff) {
+            const requested = await claimIssueReviewRequest(issue.id, reviewMailbox).catch((err) => {
+                api.logger.warn(`AgentSession ${session.id}: could not read review requests: ${err}`);
+                return undefined;
+            });
+            if (requested) {
+                api.logger.info(`AgentSession ${session.id}: consuming ${requested.requestedBy} review request ${requested.id} for ${issue.identifier ?? issue.id}`);
+                void runRequestedReview(api, linearApi, enrichedIssue, session.id, requested, reviewMailbox, requested.prUrl ? [requested.prUrl] : []);
+                return true;
+            }
+        }
+        if (reviewConfig.mentions && hasUserAuthoredSessionComment && !incomingProfileHandoff) {
+            const mentionText = (userMessage || sessionCommentBody).trim();
+            if (isReviewQuestion(mentionText)) {
+                api.logger.info(`AgentSession ${session.id}: review question on ${issue.identifier ?? issue.id} — answering read-only`);
+                void answerReviewQuestion(api, linearApi, enrichedIssue, session.id, mentionText);
+                return true;
+            }
+            const prUrls = extractPullRequestUrls(mentionText);
+            let requested;
+            try {
+                requested = await saveIssueReviewRequest({
+                    issueId: issue.id,
+                    issueIdentifier: issue.identifier,
+                    prUrl: prUrls[0],
+                    instruction: mentionText,
+                    requestedBy: "mention",
+                    requestedVia: "linear",
+                }, reviewMailbox, { claim: true });
+            }
+            catch (err) {
+                const message = err instanceof ReviewRequestConflictError
+                    ? `I'm already reviewing ${issue.identifier ?? "this issue"}. I'll publish the verdict when that review finishes.`
+                    : `I could not start the review: ${err instanceof Error ? err.message : String(err)}`;
+                await linearApi.completeSession(session.id, message).catch(() => { });
+                return true;
+            }
+            api.logger.info(`AgentSession ${session.id}: @mention review request ${requested.id} for ${issue.identifier ?? issue.id}`);
+            void runRequestedReview(api, linearApi, enrichedIssue, session.id, requested, reviewMailbox, prUrls);
+            return true;
+        }
         // An AgentSession is app-specific, but webhook delivery and delegation
         // mutations are asynchronous. A stale session can therefore arrive on the
         // profile that owned the previous workflow state. Enforce the shared
         // state-owner policy before any coding/triage agent starts. Explicit
         // cross-profile mention handoffs are exempt because their mailbox entry is
         // the authority for that one requested turn.
-        if (isDelegationSession && !pendingProfileHandoff) {
+        const activeReviewRequest = findActiveIssueReviewRequest(issue.id, reviewMailbox);
+        if (isDelegationSession && !pendingProfileHandoff && !activeReviewRequest) {
             const routing = delegateRoutingConfig(pluginConfig);
             const stateName = enrichedIssue?.state?.name;
             const expectedOwner = stateName
@@ -2532,12 +2583,21 @@ export async function handleLinearWebhook(api, req, res) {
         if (pendingProfileHandoff) {
             api.logger.info(`Issue.update ${issue.identifier ?? issue.id}: preserving ${pendingProfileHandoff.fromRole} → ${pendingProfileHandoff.targetRole} AgentSession handoff before state-owner routing`);
         }
+        // A pending/running LilReviewer request owns the delegate until it ends;
+        // state-owner routing on any profile must not release or move it.
+        const activeReviewRequest = issue?.id
+            ? findActiveIssueReviewRequest(issue.id, reviewRequestMailboxPath(pluginConfig))
+            : undefined;
+        if (activeReviewRequest) {
+            api.logger.info(`Issue.update ${issue.identifier ?? issue.id}: preserving LilReviewer review request ${activeReviewRequest.id} before state-owner routing`);
+        }
         const shouldEvaluateStateRouting = stateWasUpdated || (delegateWasUpdated && Boolean(delegateId));
         if (shouldEvaluateStateRouting &&
             routing.enabled &&
             issue?.id &&
             linearApi &&
-            !pendingProfileHandoff) {
+            !pendingProfileHandoff &&
+            !activeReviewRequest) {
             try {
                 const routed = await routeDelegateForState(routing, issue, linearApi);
                 if (routed.action === "self-delegated") {
@@ -3430,6 +3490,87 @@ async function handleCodingSessionHandoff(api, linearApi, issue, agentSessionId,
         api.logger.warn(`Could not release LilCoder after ${identifier} maintenance: ${err}`);
     });
 }
+/**
+ * Run a LilReviewer review requested through review_requests or an @mention
+ * in the given AgentSession, and record the outcome in the mailbox.
+ */
+async function runRequestedReview(api, linearApi, issue, sessionId, request, mailbox, prUrls) {
+    const identifier = issue?.identifier ?? issue?.id ?? request.issueIdentifier ?? "the issue";
+    let started;
+    try {
+        await handleDispatch(api, linearApi, issue, {
+            existingSessionId: sessionId,
+            forceReview: { instruction: request.instruction, prUrls },
+            onPipelineStarted: (pipeline) => {
+                started = pipeline;
+            },
+        });
+    }
+    catch (err) {
+        api.logger.error(`Review request ${request.id} for ${identifier} failed to start: ${err}`);
+        await finishReviewRequest(request.id, {
+            status: "failed",
+            summary: `The review could not start: ${String(err).slice(0, 500)}`,
+        }, mailbox).catch(() => { });
+        return;
+    }
+    if (!started) {
+        await finishReviewRequest(request.id, {
+            status: "failed",
+            summary: `The review of ${identifier} did not start; the Linear session explains why.`,
+        }, mailbox).catch(() => { });
+        return;
+    }
+    await started.then(() => finishReviewRequest(request.id, {
+        status: "done",
+        summary: `Review of ${identifier} finished; the verdict is on the pull request and in the Linear session.`,
+    }, mailbox), (err) => finishReviewRequest(request.id, {
+        status: "failed",
+        summary: `The review of ${identifier} failed: ${String(err).slice(0, 500)}`,
+    }, mailbox)).catch((err) => api.logger.warn(`Could not record review request ${request.id}: ${err}`));
+}
+/** Answer a question about an earlier review, read-only, in the mention's session. */
+async function answerReviewQuestion(api, linearApi, issue, sessionId, question) {
+    const identifier = issue?.identifier ?? issue?.id ?? "this issue";
+    try {
+        const comments = await linearApi.getRecentComments(issue.id, 40).catch(() => []);
+        const pullRequests = collectReviewPullRequests(issue?.attachments?.nodes ?? [], [], comments);
+        const message = [
+            `A teammate mentioned you on Linear issue ${identifier}: ${issue?.title ?? ""}`,
+            `Their question: ${sanitizePromptInput(question, 4_000)}`,
+            pullRequests.length
+                ? `Linked pull requests:\n${pullRequests.map((pr) => `- ${pr.url}`).join("\n")}`
+                : "No pull request is linked to this issue.",
+            comments.length
+                ? `Recent issue comments:\n${comments.slice(-15).map((c) => `- ${String(c.body ?? "").slice(0, 600)}`).join("\n")}`
+                : "",
+            "Answer briefly and concretely. Do not start a new review, do not publish anything on GitHub, and do not change the issue. " +
+                "If they actually want a new review, tell them to mention you asking for a review.",
+        ].filter(Boolean).join("\n\n");
+        const { runAgent, HOST_CODE_RUNNER_DENY } = await import("../agent/agent.js");
+        const result = await runAgent({
+            api,
+            agentId: "apex-reviewer",
+            sessionId: `linear-review-question-${sessionId}`,
+            message,
+            timeoutMs: 10 * 60_000,
+            abortKey: issue.id,
+            readOnly: true,
+            toolsDeny: ["linear_issues", "coding_sessions", "review_requests", ...HOST_CODE_RUNNER_DENY],
+            streaming: { linearApi, agentSessionId: sessionId, ephemeralActivity: true },
+        });
+        await linearApi.emitActivity(sessionId, {
+            type: "response",
+            body: result.success && result.output.trim()
+                ? result.output
+                : "I could not answer that just now. Mention me again, or ask for a new review.",
+        }).catch(() => { });
+    }
+    catch (err) {
+        api.logger.error(`Review question on ${identifier} failed: ${err}`);
+        await linearApi.completeSession(sessionId, "I could not answer that just now.").catch(() => { });
+    }
+}
 async function handleDispatch(api, linearApi, issue, opts) {
     const pluginConfig = await hydrateGitHubRepositoryCatalog(api.pluginConfig);
     const statePath = pluginConfig?.dispatchStatePath;
@@ -3522,7 +3663,10 @@ async function handleDispatch(api, linearApi, issue, opts) {
         name: enrichedIssue?.state?.name ?? "",
         type: enrichedIssue?.state?.type ?? "",
     };
-    const resolvedStatePlan = resolveStatePlan(workflowState, pluginConfig);
+    const forceReview = opts?.forceReview;
+    const resolvedStatePlan = forceReview
+        ? codeReviewPlan(pluginConfig)
+        : resolveStatePlan(workflowState, pluginConfig);
     const reviewOnly = isReviewOnlyPlan(resolvedStatePlan);
     let reviewTargets = [];
     // Repo/guidance the grill interview (or an explicit override) may supply.
@@ -3530,7 +3674,7 @@ async function handleDispatch(api, linearApi, issue, opts) {
     let grillGuidance = opts?.grillGuidance;
     let grillDone = opts?.grillDone;
     const remediationContract = getPlanApproval(issue.id);
-    const reviewRemediation = Boolean(remediationContract?.kind === "review-remediation" &&
+    const reviewRemediation = !forceReview && Boolean(remediationContract?.kind === "review-remediation" &&
         remediationContract.status === "approved");
     if (reviewRemediation && remediationContract) {
         // The review bundle is already a bounded, reviewer-authored contract. It
@@ -3546,10 +3690,19 @@ async function handleDispatch(api, linearApi, issue, opts) {
     // the picker — NOT a definitive selection — so a wrong guess can't silently lock
     // the dispatch to the wrong repo (which is what happened on CORE-1749).
     let priorRepoReco = [];
+    if (forceReview?.instruction?.trim()) {
+        grillGuidance = [
+            `Review request: ${forceReview.instruction.trim()}`,
+            grillGuidance?.trim(),
+        ].filter(Boolean).join("\n\n");
+    }
     if (reviewOnly || reviewRemediation) {
-        const priorSessions = await linearApi.listAgentSessions(issue.id).catch(() => []);
-        const recentComments = await linearApi.getRecentComments(issue.id, 60).catch(() => []);
-        const pullRequests = collectReviewPullRequests(enrichedIssue.attachments?.nodes ?? [], priorSessions, recentComments);
+        const explicitPullRequests = (forceReview?.prUrls ?? [])
+            .map((url) => parseGitHubPullRequestUrl(url))
+            .filter((pullRequest) => Boolean(pullRequest));
+        const pullRequests = explicitPullRequests.length
+            ? explicitPullRequests
+            : collectReviewPullRequests(enrichedIssue.attachments?.nodes ?? [], await linearApi.listAgentSessions(issue.id).catch(() => []), await linearApi.getRecentComments(issue.id, 60).catch(() => []));
         const resolved = resolveReviewTargets(pullRequests, pluginConfig);
         reviewTargets = resolved.targets;
         let blockReason = "";
@@ -4049,6 +4202,7 @@ async function handleDispatch(api, linearApi, issue, opts) {
     }
     api.logger.info(`@dispatch: state-plan "${plan.stateLabel}" for ${identifier} (state="${wfState.name}")`);
     const pipelinePromise = runStatePlan(hookCtx, dispatch, plan);
+    opts?.onPipelineStarted?.(pipelinePromise);
     pipelinePromise
         .catch(async (err) => {
         if (isCancelled(issue.id)) {

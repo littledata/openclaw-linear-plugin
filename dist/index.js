@@ -8,6 +8,8 @@ import { handleLinearWebhook } from "./src/pipeline/webhook.js";
 import { handleOAuthCallback } from "./src/api/oauth-callback.js";
 import { LinearAgentApi, resolveLinearToken } from "./src/api/linear-api.js";
 import { createDispatchService } from "./src/pipeline/dispatch-service.js";
+import { createReviewRequestService } from "./src/pipeline/review-request-service.js";
+import { reviewRequestsConfig } from "./src/pipeline/review-request-mailbox.js";
 import { registerDispatchMethods } from "./src/gateway/dispatch-methods.js";
 import { readPlanningState, setPlanningCache } from "./src/pipeline/planning-state.js";
 import { createPlannerTools } from "./src/tools/planner-tools.js";
@@ -146,6 +148,11 @@ export default function register(api) {
     }
     else {
         api.logger.info("Dispatch monitor disabled — coding is disabled on this profile.");
+    }
+    // LilReviewer consumes pull-request-only review requests from the shared
+    // mailbox. Ticketed requests arrive through Linear delegation instead.
+    if (reviewRequestsConfig(pluginConfig).consume) {
+        api.registerService(createReviewRequestService(api));
     }
     // Register dispatch gateway RPC methods (list, get, retry, escalate, cancel, stats)
     registerDispatchMethods(api);
