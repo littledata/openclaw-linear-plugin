@@ -13,6 +13,7 @@
       "cli_gemini",
       "linear_issues",
       "coding_sessions",
+      "review_requests",
       "steer_agent",
       "capture_agent_output",
       "abort_agent",
