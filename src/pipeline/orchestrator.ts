@@ -158,7 +158,7 @@ function phaseLabel(phase: PlanPhase): string {
   return agentLabel ? `Code review (${agentLabel})` : "Code review";
 }
 
-interface OrchIssue {
+export interface OrchIssue {
   id: string;
   identifier: string;
   title: string;
@@ -3124,4 +3124,78 @@ async function runPhase(
     return { success };
   }
   return { success: false, reason: `unknown phase type "${(phase as PlanPhase).type}"` };
+}
+
+/** Outcome of a review run that has no Linear issue behind it. */
+export interface StandaloneReviewOutcome {
+  /** pass/fail are real verdicts; error means the review could not run. */
+  status: "pass" | "fail" | "error";
+  /** Verdict per role id, e.g. { warden: "pass", "apex-reviewer": "fail — …" }. */
+  verdicts: Record<string, string>;
+  summary: string;
+}
+
+/**
+ * Run a review-only plan (e.g. Warden then Apex Reviewer) against the pull
+ * requests prepared in `dispatch`, with no Linear session, transitions or
+ * dispatch-state writes. Role prompts and publication policy are identical to
+ * the ticketed Code Review path: reviewers self-publish on GitHub, and an
+ * approving reviewer never runs after a gated failure.
+ * @param ctx - hook context; its linearApi is never used by this path
+ * @param dispatch - synthetic dispatch carrying the container and PR targets
+ * @param issue - synthetic issue context shown to the reviewers
+ * @param plan - a plan whose phases are all review phases
+ * @returns per-role verdicts and a short summary
+ */
+export async function runStandaloneReview(
+  ctx: HookContext,
+  dispatch: ActiveDispatch,
+  issue: OrchIssue,
+  plan: StatePlan,
+): Promise<StandaloneReviewOutcome> {
+  const verdicts: Record<string, string> = {};
+  const reviewRecords: ReviewRecord[] = [];
+  const reviewFailures: Array<{ label: string; result: PhaseResult }> = [];
+  for (let phaseIndex = 0; phaseIndex < plan.phases.length; phaseIndex++) {
+    const phase = plan.phases[phaseIndex];
+    const agentId = phaseAgentId(phase);
+    const role = agentId ? resolveRole(agentId) : undefined;
+    if (phase.type !== "review" || !role) {
+      return {
+        status: "error",
+        verdicts,
+        summary: `The review plan contains a non-review phase (${phase.type}${agentId ? `:${agentId}` : ""}).`,
+      };
+    }
+    const result = await runReviewPhase(ctx, dispatch, issue, role, phase.gate !== false, undefined, phaseKind(phase));
+    if (result.review) reviewRecords.push(result.review);
+    if (result.infrastructureFailure && !result.success) {
+      return {
+        status: "error",
+        verdicts,
+        summary: `${role.label} could not run: ${(result.reason ?? "unknown failure").slice(0, 600)}`,
+      };
+    }
+    verdicts[role.id] = result.success ? "pass" : `fail — ${(result.reason ?? "review failed").slice(0, 300)}`;
+    if (!result.success) {
+      reviewFailures.push({ label: `${phase.type}:${role.id}`, result });
+      const nextPhase = plan.phases[phaseIndex + 1];
+      const nextPhaseApproves = nextPhase?.type === "review"
+        && resolveRole(phaseAgentId(nextPhase) ?? "")?.reviewStyle === "approve";
+      if (nextPhase?.type === "review" && !nextPhaseApproves) continue;
+      break;
+    }
+  }
+  await publishReviewBundle(ctx, dispatch, reviewRecords, reviewFailures);
+  const failed = reviewFailures.length > 0;
+  const lines = Object.entries(verdicts).map(([roleId, verdict]) => `${resolveRole(roleId)?.label ?? roleId}: ${verdict}`);
+  const skipped = plan.phases
+    .map((phase) => phaseAgentId(phase))
+    .filter((roleId): roleId is string => Boolean(roleId) && !(roleId! in verdicts))
+    .map((roleId) => `${resolveRole(roleId)?.label ?? roleId}: skipped after a blocking finding`);
+  return {
+    status: failed ? "fail" : "pass",
+    verdicts,
+    summary: [...lines, ...skipped].join("\n"),
+  };
 }

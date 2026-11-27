@@ -40,7 +40,7 @@ vi.mock("./dispatch-state.js", () => ({
   completeDispatch: completeDispatchMock,
 }));
 
-import { runStatePlan } from "./orchestrator.js";
+import { runStandaloneReview, runStatePlan } from "./orchestrator.js";
 import { clearPlanApproval, getPlanApproval } from "./plan-approval-state.js";
 import { resolveStatePlan } from "./state-plan.js";
 
@@ -763,5 +763,107 @@ describe("review verdict recovery", () => {
     }));
     expect(publishPullRequestReviewMock).toHaveBeenCalledTimes(1);
     rmSync(skillsDir, { recursive: true, force: true });
+  });
+});
+
+describe("standalone (ticketless) review", () => {
+  const linearCalls: string[] = [];
+  const noLinear = new Proxy({}, {
+    get(_target, property) {
+      if (property === "then") return undefined;
+      return async () => {
+        linearCalls.push(String(property));
+        return undefined;
+      };
+    },
+  });
+  const ctx = () => ({
+    api: { logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } },
+    linearApi: noLinear,
+    notify: vi.fn().mockResolvedValue(undefined),
+    pluginConfig: {},
+  }) as any;
+  const dispatch = () => ({
+    issueId: "review-request-r1",
+    issueIdentifier: "PR-ld-shopify-1942",
+    issueTitle: "Pull request littledata/ld-shopify#1942 (no Linear ticket)",
+    worktreePath: "/tmp/openclaw-linear-standalone-review",
+    branch: "review/PR-ld-shopify-1942",
+    tier: "small",
+    model: "review",
+    status: "working",
+    dispatchedAt: "2026-11-27T10:00:00.000Z",
+    attempt: 0,
+    containerName: "openclaw-linear-PR-ld-shopify-1942",
+    containerRepos: ["ld-shopify"],
+    reviewPullRequests: [{
+      url: "https://github.com/littledata/ld-shopify/pull/1942",
+      repoName: "ld-shopify",
+      repository: "littledata/ld-shopify",
+      number: 1942,
+    }],
+  }) as any;
+  const issue = { id: "review-request-r1", identifier: "PR-ld-shopify-1942", title: "PR review" };
+  const plan = () => resolveStatePlan({ name: "Code Review", type: "started" })!;
+
+  beforeEach(() => {
+    linearCalls.length = 0;
+    execCodexMock.mockReset();
+    checkoutPullRequestMock.mockReset().mockResolvedValue({ status: 0, stdout: "", stderr: "" });
+    publishPullRequestReviewMock.mockReset().mockResolvedValue({ status: 0, stdout: "", stderr: "" });
+    resolveReviewerThreadsMock.mockReset().mockResolvedValue({
+      status: 0,
+      stdout: JSON.stringify({ reviewer: "lilreviewer", resolved: 0 }),
+      stderr: "",
+    });
+    inspectPullRequestReadinessMock.mockReset().mockResolvedValue({
+      snapshot: {},
+      blockers: [],
+      pendingChecks: [],
+      context: "PR merge readiness: no non-approval blockers",
+    });
+    updateDispatchProgressMock.mockReset();
+    completeDispatchMock.mockReset();
+  });
+
+  it("runs Warden then Apex Reviewer without any Linear or dispatch-state call", async () => {
+    execCodexMock
+      .mockResolvedValueOnce({ success: true, output: "Nothing exploitable.\nSECURITY: pass" })
+      .mockResolvedValueOnce({ success: true, output: "code review: skipped — ld-shopify admin-only (3 files)\nREVIEW: pass" });
+
+    const outcome = await runStandaloneReview(ctx(), dispatch(), issue, plan());
+
+    expect(outcome).toMatchObject({ status: "pass", verdicts: { warden: "pass", "apex-reviewer": "pass" } });
+    expect(execCodexMock).toHaveBeenCalledTimes(2);
+    expect(linearCalls).toEqual([]);
+    expect(updateDispatchProgressMock).not.toHaveBeenCalled();
+    expect(completeDispatchMock).not.toHaveBeenCalled();
+  });
+
+  it("never runs the approving reviewer after a Warden block", async () => {
+    execCodexMock.mockResolvedValueOnce({
+      success: true,
+      output: "SECURITY: fail — unauthenticated admin endpoint exposes tokens",
+    });
+
+    const outcome = await runStandaloneReview(ctx(), dispatch(), issue, plan());
+
+    expect(outcome.status).toBe("fail");
+    expect(outcome.verdicts.warden).toMatch(/^fail — /);
+    expect(outcome.verdicts["apex-reviewer"]).toBeUndefined();
+    expect(outcome.summary).toMatch(/skipped after a blocking finding/);
+    expect(execCodexMock).toHaveBeenCalledTimes(1);
+    expect(linearCalls).toEqual([]);
+  });
+
+  it("reports an infrastructure failure without publishing a verdict", async () => {
+    execCodexMock.mockResolvedValueOnce({ success: false, output: "codex app-server initialize timed out" });
+
+    const outcome = await runStandaloneReview(ctx(), dispatch(), issue, plan());
+
+    expect(outcome.status).toBe("error");
+    expect(outcome.summary).toMatch(/could not run/);
+    expect(publishPullRequestReviewMock).not.toHaveBeenCalled();
+    expect(linearCalls).toEqual([]);
   });
 });

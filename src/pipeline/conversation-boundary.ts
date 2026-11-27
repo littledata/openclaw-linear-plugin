@@ -52,6 +52,11 @@ export async function classifyConversationBoundary(
   // Explicit delivery commands are safe to route deterministically. This keeps
   // session creation working even when the sealed model classifier is
   // temporarily unavailable; ambiguous conversation still uses the model.
+  // Handing a review to LilReviewer is a tool call either assistant can make
+  // (review_requests); it is not development work, so it stays put.
+  if (isReviewerHandoffRequest(input.message)) {
+    return { intent: "general", reasoning: "review hand-off to LilReviewer", fromFallback: true };
+  }
   const deterministic = boundaryRegexFallback(input.message);
   if (deterministic.intent === "implementation") return deterministic;
 
@@ -156,6 +161,11 @@ export function boundaryRegexFallback(message: string): ConversationBoundaryResu
     return { intent: "development", reasoning: "development knowledge keyword matched", fromFallback: true };
   }
   return { intent: "general", reasoning: "no responsibility-specific keyword matched", fromFallback: true };
+}
+
+/** Whether a message asks to have LilReviewer review something. */
+export function isReviewerHandoffRequest(message: string): boolean {
+  return /\blil\s*-?\s*reviewer\b/i.test(message) && /\b(?:re-?)?review\b/i.test(message);
 }
 
 /** Resolve the action imposed by the current profile boundary. */

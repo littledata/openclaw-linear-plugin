@@ -327,6 +327,33 @@ unrelated agent delegation. A paused dispatch may be adopted for branch
 maintenance. If the issue is already idly delegated to LilCoder, it safely
 cycles that delegate to force Linear to create a fresh native AgentSession.
 
+### Requesting a LilReviewer review
+
+With `reviewRequests.enabled`, LilAgent and LilCoder get a `review_requests`
+tool. It works from any channel the agent runs in, including Slack, and does
+not need a Linear session:
+
+- `start` with only a PR URL queues a review with no Linear ticket. LilReviewer
+  (`reviewRequests.consume: true`) picks it up within `pollMs`, prepares a
+  container under a `PR-<repo>-<number>` key, and runs the Code Review roles
+  (Warden security gate, then Apex Reviewer; Apex Reviewer is skipped when
+  Warden blocks). Reviewers publish their verdict on the PR. This path never
+  calls Linear. A failure to run is recorded as `failed`; no verdict is posted.
+- `start` with an issue id delegates the issue to the review owner and records
+  a hand-off. LilReviewer then runs the Code Review plan in that issue's
+  AgentSession whatever its workflow state, using the PR URL if one was given
+  and the issue's linked PRs otherwise. While the request is pending or running,
+  state-owner routing on every profile leaves the delegate alone.
+- `status` returns a request by id, or the latest one for a PR or issue.
+
+With `reviewRequests.mentions: true`, LilReviewer answers @mentions in Linear.
+A mention runs a review of that issue in the mention's session (a PR URL in the
+comment overrides the linked PRs). A mention that is only a question about an
+earlier review ("why did you request changes?") gets a short read-only answer
+instead. A mention while a review is running is refused.
+
+All three profiles must resolve `reviewRequests.mailboxPath` to the same file.
+
 ## Additional workflows
 
 Alongside state-plan delivery, the plugin provides these Linear automation surfaces:
@@ -739,6 +766,7 @@ Each `githubApps.<role>` requires `appId`, `installationId`, and `privateKeyPath
 | `triage` | disabled | `{enabled,agentId,contextSettleMs,mirrorToSyncedSlackThread,clearDelegateOnFinish}` delegated triage capability; agent defaults to `sift`, intake settling to 5 seconds, Slack mirroring to off, and delegate release after successful completion. |
 | `delegateRouting` | disabled | `{enabled,selfOwner,owners,stateOwners,selfDelegateStates,manualOwners}` multi-profile state transfer and opt-in self-delegation policy. Owners in `manualOwners` (for example `delivery`) are never delegated automatically: a profile entering one of their states releases its own delegation instead. A typical policy uses `triage`, `delivery`, and `review` owners. |
 | `codingSessionManagement` | disabled | `{enabled,owner,handoffPath}` LilAgent-to-LilCoder native session handoff. `owner` defaults to `delivery`; both profiles must share `handoffPath`. |
+| `reviewRequests` | disabled | `{enabled,consume,mentions,mailboxPath,pollMs}` LilReviewer review requests. `enabled` registers the `review_requests` tool (LilAgent, LilCoder); `consume` runs requested reviews and `mentions` handles @LilReviewer (LilReviewer). Every profile must share `mailboxPath` (default `~/.openclaw/linear-review-requests.json`); `pollMs` defaults to 10000. |
 
 If triage and coding are both enabled on one profile, triage-capable delegation routing takes precedence where its handler matches. Separate profiles are recommended for distinct Linear app identities.
 

@@ -13,6 +13,11 @@ import {
   drainCodexControls,
 } from "../agent/codex-steering.js";
 import { createSpecialistAgentSession } from "./specialist-agent-session.js";
+import {
+  findActiveIssueReviewRequest,
+  findReviewRequest,
+  saveIssueReviewRequest,
+} from "./review-request-mailbox.js";
 
 // ── Hoisted mock values ──────────────────────────────────────────────
 const {
@@ -341,6 +346,7 @@ vi.mock("../infra/notify.js", () => ({
 vi.mock("../agent/agent.js", () => ({
   runAgent: runAgentMock,
   abortRunsFor: vi.fn().mockReturnValue(0),
+  HOST_CODE_RUNNER_DENY: ["cli_codex", "cli_claude", "cli_gemini"],
 }));
 
 import {
@@ -7333,5 +7339,201 @@ describe("session affinity routing", () => {
     const infoCalls = (result.api.logger.info as any).mock.calls.map((c: any[]) => c[0]);
     // ask_agent uses intentResult.agentId directly, not affinity
     expect(infoCalls.some((msg: string) => msg.includes("ask_agent") && msg.includes("mal"))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// LilReviewer review requests and @mentions
+// ---------------------------------------------------------------------------
+
+describe("LilReviewer review requests", () => {
+  const prUrl = "https://github.com/littledata/ld-shopify/pull/1942";
+  const issueId = "issue-review-request";
+  let mailboxPath: string;
+
+  function reviewerConfig(extra: Record<string, unknown> = {}) {
+    return {
+      grillMode: "off",
+      unassignSelfOnFinish: false,
+      conversational: { enabled: false },
+      reviewRequests: { consume: true, mentions: true, mailboxPath },
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "review",
+        owners: { triage: "app-main", delivery: "app-coding", review: "viewer-1" },
+        stateOwners: { "In Progress": "delivery", "In Code Review": "review" },
+        manualOwners: ["delivery"],
+      },
+      repos: { "ld-shopify": { path: "/root/repos/ld-shopify", github: "littledata/ld-shopify" } },
+      ...extra,
+    };
+  }
+
+  function issueInProgress(delegate: { id: string; name: string } | null) {
+    return {
+      id: issueId,
+      identifier: "CORE-2023",
+      title: "Admin console groups",
+      description: "Groups replace per-user permissions.",
+      state: { id: "state-progress", name: "In Progress", type: "started" },
+      delegate,
+      team: { id: "team-core", key: "CORE" },
+      labels: { nodes: [] },
+      comments: { nodes: [] },
+      attachments: { nodes: [{ url: "https://github.com/littledata/ld-shopify/pull/1", title: "old", sourceType: "github" }] },
+      project: null,
+    };
+  }
+
+  async function postMention(body: string, config: Record<string, unknown>, sessionId: string) {
+    return postWebhook({
+      type: "AgentSessionEvent",
+      action: "created",
+      appUserId: "viewer-1",
+      agentSession: {
+        id: sessionId,
+        issue: { id: issueId, identifier: "CORE-2023", title: "Admin console groups" },
+        comment: { id: `comment-${sessionId}`, body },
+      },
+      previousComments: [],
+      promptContext: `<issue identifier="CORE-2023"><title>Admin console groups</title></issue>`,
+    }, "/linear/webhook", config);
+  }
+
+  beforeEach(() => {
+    mailboxPath = join(mkdtempSync(join(tmpdir(), "webhook-review-requests-")), "requests.json");
+    mockLinearApiInstance.getViewerId.mockResolvedValue("viewer-1");
+    mockLinearApiInstance.listAgentSessions.mockResolvedValue([]);
+    mockLinearApiInstance.getRecentComments.mockResolvedValue([]);
+  });
+
+  it("runs the Code Review plan for a hand-off even outside a Code Review state", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue(issueInProgress({ id: "viewer-1", name: "LilReviewer" }));
+    const request = await saveIssueReviewRequest({
+      issueId,
+      issueIdentifier: "CORE-2023",
+      prUrl,
+      instruction: "focus on the migration",
+      requestedBy: "lilagent",
+    }, mailboxPath);
+
+    const result = await postDelegationSession(
+      { id: issueId, identifier: "CORE-2023", title: "Admin console groups" },
+      reviewerConfig(),
+      "session-review-handoff",
+      "viewer-1",
+    );
+
+    expect(result.status).toBe(200);
+    await vi.waitFor(() => expect(runStatePlanMock).toHaveBeenCalledOnce());
+    const [, , plan] = runStatePlanMock.mock.calls[0];
+    const [, dispatch] = registerDispatchMock.mock.calls[0];
+    expect(plan.phases.map((phase: any) => phase.agentId)).toEqual(["warden", "apex-reviewer"]);
+    expect(dispatch.reviewPullRequests).toEqual([expect.objectContaining({ url: prUrl, number: 1942 })]);
+    expect(dispatch.grillGuidance).toContain("Review request: focus on the migration");
+    expect(checkoutPullRequestInContainerMock).toHaveBeenCalledWith(
+      expect.any(String), "ld-shopify", prUrl, 1942, expect.any(Object),
+    );
+    expect(mockLinearApiInstance.updateIssue).not.toHaveBeenCalledWith(issueId, { delegateId: null });
+    await vi.waitFor(() =>
+      expect(findReviewRequest({ requestId: request.id }, mailboxPath)?.status).toBe("done"));
+  });
+
+  it("still releases a manual-owner state when no review was requested", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue(issueInProgress({ id: "viewer-1", name: "LilReviewer" }));
+
+    await postDelegationSession(
+      { id: issueId, identifier: "CORE-2023", title: "Admin console groups" },
+      reviewerConfig(),
+      "session-no-handoff",
+      "viewer-1",
+    );
+
+    expect(runStatePlanMock).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.completeSession).toHaveBeenCalledWith(
+      "session-no-handoff",
+      expect.stringContaining("No run started"),
+    );
+  });
+
+  it("runs a review in the mention's session, using a PR URL from the comment", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue(issueInProgress(null));
+
+    const result = await postMention(`@LilReviewer please review ${prUrl}`, reviewerConfig(), "session-mention-review");
+
+    expect(result.status).toBe(200);
+    await vi.waitFor(() => expect(runStatePlanMock).toHaveBeenCalledOnce());
+    const [, , plan] = runStatePlanMock.mock.calls[0];
+    const [, dispatch] = registerDispatchMock.mock.calls[0];
+    expect(plan.phases.map((phase: any) => phase.agentId)).toEqual(["warden", "apex-reviewer"]);
+    expect(dispatch.agentSessionId).toBe("session-mention-review");
+    expect(dispatch.reviewPullRequests).toEqual([expect.objectContaining({ url: prUrl })]);
+    expect(findReviewRequest({ issueId }, mailboxPath)).toMatchObject({ requestedBy: "mention", prUrl });
+    expect(runAgentMock).not.toHaveBeenCalled();
+  });
+
+  it("answers a question about an earlier review read-only", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue(issueInProgress(null));
+    runAgentMock.mockResolvedValue({ success: true, output: "Because the audit target was the group." });
+
+    await postMention("@LilReviewer why did you request changes?", reviewerConfig(), "session-mention-question");
+
+    await vi.waitFor(() => expect(runAgentMock).toHaveBeenCalledOnce());
+    expect(runAgentMock.mock.calls[0][0]).toMatchObject({ agentId: "apex-reviewer", readOnly: true });
+    await vi.waitFor(() => expect(mockLinearApiInstance.emitActivity).toHaveBeenCalledWith(
+      "session-mention-question",
+      { type: "response", body: "Because the audit target was the group." },
+    ));
+    expect(runStatePlanMock).not.toHaveBeenCalled();
+    expect(findActiveIssueReviewRequest(issueId, mailboxPath)).toBeUndefined();
+  });
+
+  it("refuses a mention while a review of the issue is running", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue(issueInProgress(null));
+    await saveIssueReviewRequest({ issueId, requestedBy: "lilagent" }, mailboxPath, { claim: true });
+
+    await postMention("@LilReviewer review this", reviewerConfig(), "session-mention-busy");
+
+    expect(runStatePlanMock).not.toHaveBeenCalled();
+    expect(mockLinearApiInstance.completeSession).toHaveBeenCalledWith(
+      "session-mention-busy",
+      expect.stringContaining("already reviewing"),
+    );
+  });
+
+  it("ignores mentions when reviewRequests.mentions is off", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue(issueInProgress(null));
+
+    await postMention("@LilReviewer review this", reviewerConfig({
+      reviewRequests: { consume: true, mentions: false, mailboxPath },
+    }), "session-mention-off");
+
+    expect(findActiveIssueReviewRequest(issueId, mailboxPath)).toBeUndefined();
+  });
+
+  it("does not let state-owner routing release a delegate a review request owns", async () => {
+    mockLinearApiInstance.getIssueDetails.mockResolvedValue(issueInProgress({ id: "viewer-1", name: "LilReviewer" }));
+    await saveIssueReviewRequest({ issueId, issueIdentifier: "CORE-2023", requestedBy: "lilagent" }, mailboxPath);
+    const mainConfig = {
+      reviewRequests: { enabled: true, mailboxPath },
+      delegateRouting: {
+        enabled: true,
+        selfOwner: "triage",
+        owners: { triage: "app-main", delivery: "app-coding", review: "viewer-1" },
+        stateOwners: { "In Progress": "delivery" },
+        manualOwners: ["delivery"],
+      },
+    };
+
+    const result = await postWebhook({
+      type: "Issue",
+      action: "update",
+      data: { id: issueId, identifier: "CORE-2023", stateId: "state-progress", delegateId: "viewer-1" },
+      updatedFrom: { delegateId: null },
+    }, "/linear/webhook", mainConfig);
+
+    expect(result.status).toBe(200);
+    expect(mockLinearApiInstance.updateIssue).not.toHaveBeenCalledWith(issueId, { delegateId: null });
+    expect(result.api.logger.info).toHaveBeenCalledWith(expect.stringContaining("preserving LilReviewer review request"));
   });
 });

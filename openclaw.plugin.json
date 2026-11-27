@@ -180,6 +180,18 @@
           "handoffPath": { "type": "string", "description": "Shared handoff mailbox path. Both LilAgent and LilCoder profiles must use the same value; default ~/.openclaw/linear-coding-session-handoffs.json." }
         }
       },
+      "reviewRequests": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Ask LilReviewer for a review (Warden security gate, then Apex code review) from LilAgent/LilCoder, with or without a Linear ticket, and let LilReviewer answer @mentions.",
+        "properties": {
+          "enabled": { "type": "boolean", "default": false, "description": "Register the review_requests tool for this profile's conversational agent (LilAgent, LilCoder)." },
+          "consume": { "type": "boolean", "default": false, "description": "This profile runs requested reviews (LilReviewer only)." },
+          "mentions": { "type": "boolean", "default": false, "description": "Handle @LilReviewer mentions in Linear: run a review, or answer a question about an earlier one (LilReviewer only)." },
+          "mailboxPath": { "type": "string", "description": "Shared request mailbox. Every profile must resolve the same file; default ~/.openclaw/linear-review-requests.json." },
+          "pollMs": { "type": "number", "minimum": 1000, "default": 10000, "description": "How often LilReviewer checks for pull-request-only requests." }
+        }
+      },
       "planningStatePath": { "type": "string", "description": "Path to planning state JSON file (default: ~/.openclaw/linear-planning-state.json)" },
       "notifications": {
         "type": "object",

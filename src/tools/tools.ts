@@ -4,6 +4,8 @@ import { createLinearIssuesTool } from "./linear-issues-tool.js";
 import { createSteeringTools } from "./steering-tools.js";
 import { createContainerTools } from "./container-tools.js";
 import { createCodingSessionsTool } from "./coding-sessions-tool.js";
+import { createReviewRequestsTool } from "./review-requests-tool.js";
+import { reviewRequestsConfig } from "../pipeline/review-request-mailbox.js";
 
 export function createLinearTools(api: OpenClawPluginApi, ctx: Record<string, unknown>): any[] {
   const pluginConfig = (api as any).pluginConfig as Record<string, unknown> | undefined;
@@ -27,6 +29,13 @@ export function createLinearTools(api: OpenClawPluginApi, ctx: Record<string, un
     linearIssuesTools.push(createCodingSessionsTool(api, ctx as any));
   } catch (err) {
     api.logger.warn(`coding_sessions tool not available: ${err}`);
+  }
+  if (reviewRequestsConfig(pluginConfig).enabled) {
+    try {
+      linearIssuesTools.push(createReviewRequestsTool(api, ctx as any));
+    } catch (err) {
+      api.logger.warn(`review_requests tool not available: ${err}`);
+    }
   }
 
   // Per-ticket container sandbox tools (write-isolated code changes + running).
